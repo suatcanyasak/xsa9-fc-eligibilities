@@ -1,0 +1,1062 @@
+// ==UserScript==
+// @name         Rodeo Planned ve Charge Saatlik İhtiyaç
+// @namespace    http://tampermonkey.net/
+// @version      6.11
+// @description  Total ve tüm PP tablolarının (PPSingles, PPMultiSmallMPPB, PPMultiNonSort, PPHOV, PPHOVLarge, PPGiftWrap, PPGiftWrapSingles…) her birine: (B) Planned Subtotal (FRACS=ALL), (C) Expected New Charge, (F)/(G) saatlik ihtiyaç (/sa), düzenlenebilir mola satırı (CPT bazında, 🔒 ile kalıcı) ve net süre. Picking ile ReadyToPick arasına CPT başlık satırları, ilk iki sütun tablo boyunca sabit. v6.8: FC adı URL'den alınır (XSA9 sabit değil). v6.11: Planned bölümü olmayan tablolara (ör. PPGiftWrap) (B) Planned Subtotal satırı eklenir ve diğer tablolar gibi işlenir; Picking / WorkInProgress bölümü olmayan tablolarda o bölüm 0 sayılır.
+// @match        *://*.amazonoperations.app/*/ExSD*
+// @match        https://throughput.eu.aftx.amazonoperations.app/*/lagrange*
+// @grant        GM_xmlhttpRequest
+// @grant        GM_setValue
+// @grant        GM_getValue
+// @grant        GM_addValueChangeListener
+// @grant        GM_removeValueChangeListener
+// @connect      throughput.eu.aftx.amazonoperations.app
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    // FC adı adresten (rodeo.../XSA9/ExSD → XSA9); Lagrange adresi de buna göre kurulur
+    const FC_NAME = (location.pathname.split('/')[1] || 'XSA9').toUpperCase();
+    const LAGRANGE_URL = 'https://throughput.eu.aftx.amazonoperations.app/' + FC_NAME + '/lagrange/';
+    const norm = s => String(s || '').replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ').trim();
+    const txt = el => ((el.innerText != null ? el.innerText : el.textContent) || '');
+
+    /* ---------- Lagrange tablosu okuyucuları (Lagrange sayfası, iframe ya da fetch edilen HTML için ortak) ---------- */
+    const isNum = s => /^-?\d+([.,]\d+)?$/.test(s);
+    const toN = s => parseFloat(String(s).replace(',', '.'));
+    const SLOT_RE = /(\d{1,2})\/(\d{1,2})\s*(\d{1,2}):(\d\d)\s*(AM|PM)\s*(?:to|-|–|—)\s*(?:(\d{1,2})\/(\d{1,2})\s*)?(\d{1,2}):(\d\d)\s*(AM|PM)/i;
+    const hh = (h, ap) => (+h % 12) + (ap.toUpperCase() === 'PM' ? 12 : 0);
+
+    function cellVal(c) {
+        if (!c) return 0;
+        const inp = c.querySelector('input, textarea');
+        const ov = inp ? String(inp.value == null ? '' : inp.value).trim() : '';
+        if (isNum(ov)) return toN(ov);
+        const dv = c.querySelector('[id*="efaultThroughput"]') || c.querySelector('div');
+        let df = dv ? norm(txt(dv)) : '';
+        if (!isNum(df)) { const m = norm(txt(c)).match(/-?\d+([.,]\d+)?/); df = m ? m[0] : ''; }
+        return isNum(df) ? toN(df) : 0;
+    }
+    function findLagTable(doc) {
+        const dv = doc.querySelector('[id*="efaultThroughputs"]');
+        if (dv && dv.closest('table')) return dv.closest('table');
+        const hr = doc.querySelector('tr.tableHeaderRow');
+        if (hr && SLOT_RE.test(norm(txt(hr)))) return hr.closest('table');
+        return null;
+    }
+    function parseSlot(m, st) {
+        const sm = +m[1];
+        if (st.first) { st.first = false; if (sm - 1 > new Date().getMonth() + 6) st.y--; }
+        if (st.last && sm < st.last) st.y++;
+        st.last = sm;
+        const ey = (m[6] != null && +m[6] < sm) ? st.y + 1 : st.y;
+        const s = new Date(st.y, sm - 1, +m[2], hh(m[3], m[5]), +m[4]);
+        let e;
+        if (m[6] == null) {
+            e = new Date(st.y, sm - 1, +m[2], hh(m[8], m[10]), +m[9]);
+            if (e <= s) e.setDate(e.getDate() + 1);
+        } else e = new Date(ey, +m[6] - 1, +m[7], hh(m[8], m[10]), +m[9]);
+        return [+s, +e];
+    }
+    function readLagTable(t) {
+        const trs = [...t.querySelectorAll('tr')].filter(tr => tr.closest('table') === t);
+        const hi = trs.findIndex(tr => tr.classList.contains('tableHeaderRow') || SLOT_RE.test(norm(txt(tr))));
+        if (hi < 0) return null;
+        const st = { y: new Date().getFullYear(), last: 0, first: true };
+        const sl = [], idx = [];
+        [...trs[hi].children].forEach((c, j) => {
+            if (j < 2) return;
+            const parts = [c.textContent, c.innerText, c.getAttribute('title')];
+            let m = null;
+            for (const tx of parts.filter(Boolean).map(norm)) { m = SLOT_RE.exec(tx); if (m) break; }
+            if (!m) return;
+            sl.push(parseSlot(m, st)); idx.push(j);
+        });
+        if (!sl.length) return null;
+        const rw = [];
+        trs.slice(hi + 1).forEach(tr => {
+            const cs = [...tr.children];
+            if (cs.length < 3) return;
+            const cells = idx.map(j => cellVal(cs[j]));
+            if (cells.some(v => v > 0) || /^(outbound|multis|singles)$/i.test(norm(txt(cs[0])))) rw.push(cells);
+        });
+        if (!rw.length) return null;
+        const cells = sl.map((_, i) => rw.slice(0, 2).reduce((t, r) => t + r[i], 0));
+        return { slots: sl, cells };
+    }
+    function readLagGlobal(doc) {
+        const seen = new Set(), sl = [];
+        const st = { y: new Date().getFullYear(), last: 0, first: true };
+        doc.querySelectorAll('th,td').forEach(c => {
+            if (c.querySelector('th,td')) return;
+            const t = norm(txt(c));
+            if (t.length > 70) return;
+            const m = SLOT_RE.exec(t);
+            if (!m || seen.has(t)) return;
+            seen.add(t); sl.push(parseSlot(m, st));
+        });
+        const by = {};
+        doc.querySelectorAll('[id*="efaultThroughputs"]').forEach(el => {
+            const mm = /^(.*?)defaultThroughputs(\d+)$/i.exec(el.id);
+            if (!mm) return;
+            const c = el.closest('td,th'); if (!c) return;
+            (by[mm[1].toLowerCase()] = by[mm[1].toLowerCase()] || new Map()).set(+mm[2], c);
+        });
+        const mp = by.multis && by.singles ? [by.multis, by.singles] : Object.values(by).slice(0, 1);
+        if (!sl.length || !mp.length || mp.some(m => m.size !== sl.length)) return null;
+        const cells = sl.map((_, i) => mp.reduce((t, m) => t + cellVal([...m.entries()].sort((a, b) => a[0] - b[0])[i][1]), 0));
+        return { slots: sl, cells };
+    }
+    function readLagrange(doc) {
+        const t = findLagTable(doc);
+        let d = null, g = null;
+        try { d = t ? readLagTable(t) : null; } catch (e) {}
+        try { g = readLagGlobal(doc); } catch (e) {}
+        if (g && (!d || g.slots.length > d.slots.length)) d = g;
+        return d;
+    }
+
+    /* =====================================================================
+       A) LAGRANGE SAYFASI (gizli iframe): yalnızca Rodeo istediyse okur ve kaydeder
+       ===================================================================== */
+    if (location.hostname === 'throughput.eu.aftx.amazonoperations.app') {
+        const lreq = GM_getValue('bc_lag_req', 0);
+        if (!lreq || Date.now() - lreq > 120000) return;
+
+        let lSig = '', lTries = 0;
+        const lTimer = setInterval(() => {
+            try {
+                if (++lTries > 150) { clearInterval(lTimer); return; }
+                const d = readLagrange(document);
+                if (!d) return;
+                const sig = JSON.stringify(d);
+                if (sig !== lSig) { lSig = sig; return; }   // iki ardışık okuma aynıysa sayfa yüklenmiş
+                clearInterval(lTimer);
+                GM_setValue('bc_lag_data', JSON.stringify({ t: Date.now(), slots: d.slots }));
+                GM_setValue('bc_lag_req', 0);
+                if (window.top === window.self) { try { window.close(); } catch (e) {} }
+            } catch (e) { console.error('[Rodeo B/C] Lagrange', e); }
+        }, 200);
+        return;
+    }
+
+    /* =====================================================================
+       B) RODEO TARAFI
+       ===================================================================== */
+    if (window.top !== window.self) return;   // iframe içinde çalışma
+
+    const fracs = new URLSearchParams(location.search).get('fracs');
+    if (fracs !== 'NON_FRACS') return;
+
+    const CACHE_KEY = 'rodeo_bc_cache_v6';   // v6: tablo başına veri ({tables:{...}})
+    const LAG_CACHE_KEY = 'rodeo_bc_lag';
+    const num = s => parseFloat(String(s || '').replace(/,/g, '')) || 0;
+
+    const UTIL_CUTOFF_MIN = 15;   // her CPT'den önceki son kaç dakika hesaba katılmasın
+    const MIN_MS = 60000;
+    const LAG_FRESH_MS = 10 * MIN_MS;   // Lagrange verisi bundan tazeyse yeniden çekilmez
+    const LAG_FRAME_MS = 25000, LAG_XHR_MS = 30000;
+
+    const MON = { oca:0, jan:0, 'şub':1, sub:1, feb:1, mar:2, nis:3, apr:3, may:4, haz:5, jun:5,
+        tem:6, jul:6, 'ağu':7, agu:7, aug:7, eyl:8, sep:8, eki:9, oct:9, kas:10, nov:10, ara:11, dec:11 };
+
+    let injData = null, injStarted = false, busy = false;
+    let fracsNote = '', lagNote = '', predNote = '';
+    let lagSlots = null, lagTime = 0, lagCancel = null;
+
+    /* ---------- Manuel mola düzenlemeleri ----------
+       brkOv: { "<CPT ms>": dakika }  (o CPT'nin bir önceki CPT'ye göre mola süresi). Tüm tablolar için ortaktır.
+       brkLock işaretliyse brkOv localStorage'a yazılır ve yenilemede geri yüklenir; değilse yenilemede otomatik veri gelir. */
+    const BRK_KEY = 'rodeo_bc_brk';
+    let brkOv = {}, brkLock = false, rerun = null;
+    try {
+        const s = JSON.parse(localStorage.getItem(BRK_KEY) || 'null');
+        if (s && s.locked) { brkLock = true; brkOv = s.vals || {}; }
+    } catch (e) {}
+    function saveBrk() {
+        try {
+            if (!brkLock) { localStorage.removeItem(BRK_KEY); return; }
+            const old = Date.now() - 2 * 86400000;
+            Object.keys(brkOv).forEach(k => { if (+k < old) delete brkOv[k]; });   // geçmiş CPT'leri temizle
+            localStorage.setItem(BRK_KEY, JSON.stringify({ locked: true, vals: brkOv }));
+        } catch (e) {}
+    }
+    try {
+        const c = JSON.parse(localStorage.getItem(LAG_CACHE_KEY) || 'null');
+        if (c && Array.isArray(c.slots)) { lagSlots = c.slots; lagTime = c.t || 0; }
+    } catch (e) {}
+
+    /* ---------- Görünüm: her satır kendi rengi + kalın sol şerit ---------- */
+    const GRP = {
+        b:   { bg: '#dcfce7', fg: '#14532d', accent: '#16a34a' },   // (B) Planned Subtotal  – yeşil
+        c:   { bg: '#fef3c7', fg: '#78350f', accent: '#d97706' },   // (C) Expected New Charge – amber
+        f:   { bg: '#dbeafe', fg: '#1e3a8a', accent: '#2563eb' },   // (F) ihtiyaç /sa – mavi
+        g:   { bg: '#ede9fe', fg: '#4c1d95', accent: '#7c3aed' },   // (G) ihtiyaç /sa – mor
+        net: { bg: '#f1f5f9', fg: '#475569', accent: '#94a3b8' },   // kalan süre – gri
+        brk: { bg: '#ffedd5', fg: '#7c2d12', accent: '#ea580c' }    // mola (düzenlenebilir) – turuncu
+    };
+    const mk = (grp, label, full, cls) => Object.assign({ label, full, cls: cls || '' }, GRP[grp]);
+    const RATE_TIP = "Saatlik ihtiyaç = kümülatif adet ÷ net süre (sa). Net süre = CPT'ye kalan süre − son " +
+        UTIL_CUTOFF_MIN + " dk − molalar";
+    const SPEC = {
+        C:   mk('c',   '(C) Expected New Charge', '(C) Expected New Charge', 'rc-c rc-strong'),
+        RF:  mk('f',   '(F) İhtiyaç /sa', '(F) saatlik ihtiyaç. F = planlanan + picking + WIP, sütunlar boyunca kümülatif. ' + RATE_TIP, 'rc-f rc-key'),
+        RG:  mk('g',   '(G) İhtiyaç /sa', '(G) saatlik ihtiyaç. G = picking + WIP + beklenen yeni yük, sütunlar boyunca kümülatif. ' + RATE_TIP, 'rc-g rc-key'),
+        NET: mk('net', 'Net süre (sa:dk)', "Net süre = CPT'ye kalan süre − son " + UTIL_CUTOFF_MIN + ' dk − molalar', 'rc-net rc-muted'),
+        BRK: mk('brk', 'Mola (dk)', "Mola (dk): bir önceki CPT ile bu CPT arasındaki mola süresi (ilk sütun: şimdiden itibaren). " +
+            "Lagrange'dan otomatik gelir; kutuya yazarak değiştirebilirsin, kutuyu boşaltırsan otomatiğe döner. " +
+            "Mola değerleri tüm tablolar için ortaktır. 🔒 işaretliyse sayfa yenilenince senin değerlerin korunur, işaretli değilse otomatik veri tekrar gelir.", 'rc-brk')
+    };
+    // Satır yükseklikleri (px): ana tablo ve sabit sütun klonunda birebir aynı olsun diye sabitlenir
+    SPEC.C.h = 34; SPEC.RF.h = 36; SPEC.RG.h = 36; SPEC.BRK.h = 36; SPEC.NET.h = 30;
+
+    // Tablo başına satır id'leri (idx = tablonun sayfadaki sırası). h = CPT başlık kopyası satırlarının ön eki (h-0, h-1, ...)
+    const ROW_IDS = idx => ({
+        c: 'rodeo-expected-row-' + idx, f: 'rodeo-rate-f-row-' + idx, g: 'rodeo-rate-g-row-' + idx,
+        m: 'rodeo-brk-row-' + idx, n: 'rodeo-net-row-' + idx, h: 'rodeo-hdr-row-' + idx
+    });
+
+    const fmtNum = n => Math.round(n).toLocaleString('en-US');
+    const fmtHM = min => { const m = Math.max(0, Math.round(min)); return Math.floor(m / 60) + ':' + String(m % 60).padStart(2, '0'); };
+
+    function ensureStyle() {
+        if (document.getElementById('rodeo-bc-style')) return;
+        const css = [
+            // sitenin sabit-sütun klonu ve Picking altındaki eski Planned Subtotal satırı: gizli
+            '.rc-clone { display: none !important; }',
+            'tr.rc-dup { display: none !important; }',
+            // Sticky hücrelerde çizgilerin kaymaması için border-collapse kapalı; her hücre yalnızca sağ+alt çizgi çizer.
+            // width:max-content → tablo kutusu içerik kadar geniş olur, böylece sticky sütunlar en sona kadar sabit kalır.
+            'table.rodeo-wide { border-collapse: separate !important; border-spacing: 0 !important; border-top: 1px solid rgba(15,23,42,.3);' +
+                ' width: max-content !important; min-width: 100%; max-width: none !important; }',
+            'table.rodeo-wide td, table.rodeo-wide th { padding: 5px 8px !important; min-width: 46px; white-space: nowrap;' +
+                ' border-top-width: 0 !important; border-left-width: 0 !important; }',
+            '.rodeo-wide td:first-child { min-width: 0; }',
+            // ortak: B satırı ve bizim satırlar
+            'tr.rc-row > td, tr.rc-b > td { text-align: right; font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums;' +
+                ' border-top: 3px solid #fff !important; border-left-width: 0 !important;' +
+                ' border-right: 1px solid rgba(15,23,42,.14) !important; border-bottom: 1px solid rgba(15,23,42,.14) !important; }',
+            'table.rodeo-wide tr.rc-row > td { padding-top: 2px !important; padding-bottom: 2px !important; vertical-align: middle; }',
+            'tr.rc-key > td { font-size: 15px; font-weight: 700; }',
+            'tr.rc-muted > td { font-size: 12px; font-weight: 400; font-style: italic; }',
+            'tr.rc-first > td { border-top: 4px solid #fff !important; }',
+            'tr.rc-row > td.rc-label, tr.rc-b > td.rc-label { text-align: left !important; font-size: 12px !important;' +
+                ' font-weight: 700 !important; font-style: normal !important; padding-left: 8px !important; }',
+            'tr.rc-brk > td { font-weight: 600; }',
+            'input.rc-brk-in { width: 42px; box-sizing: border-box; text-align: right; font: 600 12px Arial, sans-serif; padding: 1px 3px;' +
+                ' border: 1px solid #94a3b8; border-radius: 3px; background: #fff; color: #0f172a; -moz-appearance: textfield; }',
+            'input.rc-brk-in::-webkit-outer-spin-button, input.rc-brk-in::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }',
+            'input.rc-brk-in.manual { background: #fde047; border-color: #a16207; }',
+            'tr.rc-brk label.rc-lock { cursor: pointer; font-weight: 700; white-space: nowrap; margin-left: 4px; }',
+            // ilk iki sütun (etiket + Total) tüm tablolarda sabit; hücre arka planı opak (altından kayan içerik görünmez)
+            '.rc-s0 { position: sticky !important; left: 0; z-index: 11; box-shadow: inset 1px 0 0 rgba(15,23,42,.3); }',
+            '.rc-s1 { position: sticky !important; left: var(--rc-w0, 0px); z-index: 10; box-shadow: 2px 0 0 rgba(15,23,42,.28); }'
+        ];
+        Object.keys(GRP).forEach(k => {
+            const g = GRP[k];
+            css.push('tr.rc-' + k + ' > td { background-color: ' + g.bg + ' !important; color: ' + g.fg + ' !important; }');
+            css.push('tr.rc-' + k + ' > td.rc-label { border-left: 6px solid ' + g.accent + ' !important; }');
+        });
+        const st = document.createElement('style');
+        st.id = 'rodeo-bc-style';
+        st.textContent = css.join('\n');
+        document.head.appendChild(st);
+    }
+
+    function ensureRow(id, spec, anchor, colCount) {
+        let tr = document.getElementById(id);
+        if (!tr) { tr = document.createElement('tr'); tr.id = id; }
+        const cls = 'rc-row' + (spec.cls ? ' ' + spec.cls : '');
+        if (tr.className !== cls) tr.className = cls;
+        tr.style.backgroundColor = spec.bg;
+        tr.style.color = spec.fg;
+        const hpx = (spec.h || 0) + 'px';
+        if (spec.h && tr.style.height !== hpx) tr.style.height = hpx;
+        if (tr.previousElementSibling !== anchor) anchor.parentNode.insertBefore(tr, anchor.nextSibling);
+        if (tr.cells.length !== colCount || tr.dataset.label !== spec.label) {
+            tr.dataset.label = spec.label;
+            tr.textContent = '';
+            const l = document.createElement('td');
+            l.className = 'rc-label';
+            l.textContent = spec.label;
+            l.dataset.full = spec.full || spec.label;
+            l.title = l.dataset.full;
+            tr.appendChild(l);
+            for (let i = 1; i < colCount; i++) tr.appendChild(document.createElement('td'));
+        }
+        return tr;
+    }
+
+    function setCell(row, i, text, title) {
+        const c = row.cells[i];
+        if (!c) return;
+        if (c.innerText !== text) c.innerText = text;
+        const t = title || '';
+        if (c.title !== t) c.title = t;
+    }
+
+    /* ---------- Yardımcılar ---------- */
+    function findRow(name, root) {
+        for (const row of (root || document).querySelectorAll('tr')) {
+            const c = row.cells[0] ? txt(row.cells[0]).trim().replace(/^\([A-Z]\)\s*/, '') : '';
+            if (c === name) return row;
+        }
+        return null;
+    }
+
+    // Etiketinde +/- (aç/kapa) simgesi olabilen satırlar için (ReadyToPick gibi)
+    function findRowLoose(name, table) {
+        for (const row of table.querySelectorAll('tr')) {
+            if (row.closest('table') !== table) continue;
+            const c = row.cells[0];
+            if (!c) continue;
+            const t = norm(txt(c)).replace(/[+\-−⊕⊖]/g, '').trim();
+            if (t === name) return row;
+        }
+        return null;
+    }
+
+    // Tablonun başlığı (PPSingles, PPMultiSmallMPPB, ...). Bulunamazsa '' (Total tablosu gibi).
+    function titleOf(table) {
+        let node = table;
+        for (let level = 0; level < 6; level++) {
+            const parent = node.parentElement;
+            if (!parent) break;
+            const sibs = [...parent.children];
+            for (let i = sibs.indexOf(node) - 1; i >= 0; i--) {
+                const v = norm(txt(sibs[i]));
+                if (/^PP[A-Za-z0-9]+$/.test(v)) return v;
+                if (/^total$/i.test(v)) return 'Total';
+            }
+            node = parent;
+        }
+        return '';
+    }
+
+    function isFloating(el) {
+        try {
+            for (let n = el.parentElement; n && n !== el.ownerDocument.body; n = n.parentElement) {
+                const win = el.ownerDocument.defaultView || window;
+                const p = win.getComputedStyle(n).position;
+                if (p === 'fixed' || p === 'absolute') return true;
+            }
+        } catch (e) {}
+        return false;
+    }
+
+    // Sayfadaki 'Planned Subtotal' satırı olan tüm tablolar (Total + PP tabloları). Canlı sayfa ve FRACS=ALL sayfası için aynı sıra/anahtar.
+    // Site, kaydırma için tabloyu (ya da ilk sütunlarını) klonlayıp üstüne bindirir: böyle bir klon, kendisinden
+    // daha geniş bir tablonun üstüne oturuyorsa "klon" sayılır, listeye girmez, out.clones içine konur.
+    function listTables(root) {
+        const doc = root || document;
+        const hasLayout = !!doc.defaultView;
+        let cand = [];
+        doc.querySelectorAll('table').forEach(table => {
+            let row = findRow('Planned Subtotal', table), cells;
+            if (row) {
+                if (row.closest('table') !== table) return;   // iç içe tabloların dış kabını atla
+                cells = row.cells.length;
+            } else {
+                // v6.11: Planned bölümü olmayan PP tablosu (ör. PPGiftWrap): Picking Subtotal + CPT başlığı varsa alınır
+                const pr = findRow('Picking Subtotal', table);
+                if (!pr || pr.closest('table') !== table || !isExsdTable(table)) return;
+                row = null; cells = pr.cells.length;
+            }
+            cand.push({ table, row, cells, fl: null, rect: table.getBoundingClientRect() });
+        });
+        if (hasLayout) cand = cand.filter(c => c.rect.width * c.rect.height > 0);   // gizli (display:none) klonları atla
+
+        const floatOf = c => (c.fl === null ? (c.fl = isFloating(c.table)) : c.fl);
+        const cloneOf = cand.map(() => -1);
+        cand.forEach((x, i) => {
+            const a = x.rect, areaA = a.width * a.height;
+            if (areaA <= 0) return;
+            for (let j = 0; j < cand.length; j++) {
+                if (j === i) continue;
+                const y = cand[j], b = y.rect;
+                const w = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+                const h = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+                if (w <= 0 || h <= 0 || (w * h) / areaA < 0.7) continue;   // x, y'nin üstünde oturmuyor
+                const better = y.cells > x.cells ||
+                    (y.cells === x.cells && ((floatOf(x) && !floatOf(y)) || (floatOf(x) === floatOf(y) && j < i)));
+                if (better) { cloneOf[i] = j; break; }
+            }
+        });
+
+        const out = [], used = {};
+        out.clones = [];
+        cand.forEach((c, i) => {
+            if (cloneOf[i] >= 0) {
+                let k = cloneOf[i], guard = 0;
+                while (cloneOf[k] >= 0 && guard++ < 10) k = cloneOf[k];
+                out.clones.push({ table: c.table, orig: cand[k].table });
+                return;
+            }
+            let key = titleOf(c.table) || 'Total';
+            if (used[key]) key = key + '#' + out.length;
+            used[key] = 1;
+            out.push({ table: c.table, row: c.row, key, idx: out.length });
+        });
+        return out;
+    }
+
+    // ExSD CPT tablosu mu? (ilk satırlarda en az 2 saat başlığı)
+    function isExsdTable(table) {
+        const rows = [...table.rows].slice(0, 3);
+        return rows.some(r => [...r.cells].filter(c => /\d{1,2}:\d{2}/.test(txt(c))).length >= 2);
+    }
+
+    // v6.11: Planned bölümü olmayan tabloya (B) Planned Subtotal satırı ekler (başlık satırlarının hemen altına).
+    // Eklendikten sonra satır "Planned Subtotal" adıyla bulunur, sonraki turlarda yeniden eklenmez.
+    function ensureSynthB(table, idx) {
+        const pr = findRow('Picking Subtotal', table);
+        if (!pr) return null;
+        let last = null;
+        for (const r of table.rows) {
+            if (r.classList.contains('rc-hdr')) break;
+            if (r.querySelector('th')) last = r; else break;
+        }
+        if (!last) return null;
+        const tr = document.createElement('tr');
+        tr.id = 'rodeo-b-row-' + idx + '-' + Date.now();
+        tr.dataset.rcSynth = '1';
+        for (let i = 0; i < pr.cells.length; i++) {
+            const td = document.createElement('td');
+            td.textContent = i ? '0' : '(B) Planned Subtotal';
+            tr.appendChild(td);
+        }
+        if (last.parentNode.tagName === 'THEAD' && table.tBodies[0]) table.tBodies[0].insertBefore(tr, table.tBodies[0].firstChild);
+        else last.parentNode.insertBefore(tr, last.nextSibling);
+        return tr;
+    }
+
+    /* ---------- Sitenin klon (sabit sütun) tablosunu gizle: sticky sütunlarımız onun işini görür ---------- */
+    const cloneWraps = new Set();
+    function markClones(list) {
+        (list.clones || []).forEach(({ table, orig }) => {
+            let el = table;
+            while (el.parentElement && !el.parentElement.contains(orig)) el = el.parentElement;
+            if (!el || el === document.body || el === document.documentElement || el.contains(orig)) return;
+            if (list.some(o => el.contains(o.table))) return;   // güvenlik: gerçek bir tabloyu asla gizleme
+            if (!el.classList.contains('rc-clone')) el.classList.add('rc-clone');
+            cloneWraps.add(el);
+        });
+    }
+
+    function getHeaders(table) {
+        const headerRows = [];
+        for (const row of table.querySelectorAll('tr')) {
+            if (row.classList.contains('rc-hdr')) continue;   // bizim eklediğimiz başlık kopyalarını sayma
+            if (row.querySelector('th')) headerRows.push(row); else break;
+        }
+        if (!headerRows.length) return [];
+
+        let maxCols = 0;
+        const dataRow = table.querySelector('tbody tr');
+        if (dataRow) maxCols = dataRow.cells.length;
+        else headerRows.forEach(r => {
+            let c = 0;
+            r.querySelectorAll('th').forEach(th => c += parseInt(th.getAttribute('colspan') || 1, 10));
+            if (c > maxCols) maxCols = c;
+        });
+
+        const headers = Array.from({ length: maxCols }, () => []);
+        const grid = headerRows.map(() => Array(maxCols).fill(null));
+
+        headerRows.forEach((row, r) => {
+            let ci = 0;
+            row.querySelectorAll('th').forEach(th => {
+                while (grid[r][ci] !== null) ci++;
+                const text = txt(th).trim().replace(/\s+/g, ' ');
+                const cs = parseInt(th.getAttribute('colspan') || 1, 10);
+                const rs = parseInt(th.getAttribute('rowspan') || 1, 10);
+                for (let i = 0; i < rs; i++) for (let j = 0; j < cs; j++) {
+                    if (r + i < headerRows.length && ci + j < maxCols) {
+                        grid[r + i][ci + j] = text;
+                        if (text && !headers[ci + j].includes(text)) headers[ci + j].push(text);
+                    }
+                }
+                ci += cs;
+            });
+        });
+
+        const dateRe = /(Eki|Oca|Şub|Mar|Nis|May|Haz|Tem|Ağu|Eyl|Kas|Ara)\s*(\d{1,2})/i;
+        const timeRe = /^\d{2}:\d{2}$/;
+        let lastDate = '';
+        return headers.map(parts => {
+            let hasDate = false;
+            for (const p of parts) {
+                const dm = p.match(dateRe);
+                if (dm) { lastDate = dm[1] + ' ' + dm[2]; hasDate = true; break; }
+            }
+            if (!hasDate && lastDate && parts.some(p => timeRe.test(p))) parts.unshift(lastDate);
+            return parts.join(' ').trim();
+        });
+    }
+
+    // Sütun başlıklarındaki CPT zamanlarını (ms) çıkarır. "Total" sütunu = Infinity, okunamayan = null.
+    function colTimes(headers, n) {
+        const build = y0 => {
+            let y = y0, lastMon = -1, curMon = null, curDay = null;
+            const out = new Array(n).fill(null);
+            for (let i = 1; i < n; i++) {
+                const hdr = (headers[i] || '').trim();
+                if (/^total$/i.test(hdr)) { out[i] = Infinity; continue; }
+                const tm = /(\d{1,2}):(\d{2})\s*$/.exec(hdr);
+                if (!tm) continue;
+                const dm = /([^\d\s:]+)\s*(\d{1,2})\s+\d{1,2}:\d{2}\s*$/.exec(hdr);
+                if (dm) {
+                    const mo = MON[dm[1].toLowerCase().replace('.', '')];
+                    if (mo !== undefined) {
+                        if (lastMon >= 0 && mo < lastMon) y++;
+                        lastMon = mo; curMon = mo; curDay = +dm[2];
+                    }
+                }
+                if (curMon !== null) out[i] = +new Date(y, curMon, curDay, +tm[1], +tm[2]);
+            }
+            return out;
+        };
+        const y = new Date().getFullYear();
+        let out = build(y);
+        const first = out.find(v => v !== null && isFinite(v));
+        if (first !== undefined && first < Date.now() - 200 * 86400000) out = build(y + 1); // Aralık → Ocak geçişi
+        return out;
+    }
+
+    // CORA (autocora) ile aynı net süre mantığı:
+    // net = (CPT − şimdi) − son 15 dk − (şimdi→CPT arasına düşen Lagrange molaları; özgün süresi 15 ya da 30 dk olan slotlar)
+    function netTime(T, ref, slots) {
+        if (T === null || T === undefined || !isFinite(T)) return null;
+        const gross = (T - ref) / MIN_MS;
+        if (gross <= 0) return null;
+        let brk = 0;
+        (slots || []).forEach(s => {
+            const d = (s[1] - s[0]) / MIN_MS;
+            if (d !== 15 && d !== 30) return;
+            const ov = Math.min(s[1], T) - Math.max(s[0], ref);
+            if (ov > 0) brk += ov / MIN_MS;
+        });
+        return { gross, brk, net: gross - UTIL_CUTOFF_MIN - brk };
+    }
+
+    /* ---------- FRACS=ALL verisini oku (her tablo için ayrı) ---------- */
+    function rowMap(row, headers) {
+        const o = {};
+        for (let i = 0; i < row.cells.length; i++) o[headers[i] || `idx_${i}`] = txt(row.cells[i]).trim().replace(/\s+/g, ' ');
+        return o;
+    }
+
+    function extractFracs(doc) {
+        const tables = {};
+        let ok = false;
+        listTables(doc).forEach(({ table, row: subRow, key }) => {
+            const planned = findRow('PlannedShipment', table);
+            const predicted = findRow('PredictedCharge', table);
+            const src = planned || subRow;   // PlannedShipment yoksa ALL sayfasındaki Planned Subtotal
+            const headers = getHeaders(table);
+            if (!src) {   // v6.11: Planned bölümü hiç yok (ör. PPGiftWrap): B = 0
+                tables[key] = { planned: {}, predicted: predicted ? rowMap(predicted, headers) : {}, hasPlanned: false, hasPred: !!predicted, noPlanned: true };
+                return;
+            }
+            if (src.cells.length <= 3) return;
+            if (planned && predicted) ok = true;
+            tables[key] = {
+                planned: rowMap(src, headers),
+                predicted: predicted ? rowMap(predicted, headers) : {},
+                hasPlanned: !!planned, hasPred: !!predicted
+            };
+        });
+        return ok ? { tables, t: Date.now() } : null;
+    }
+
+    function loadInFrame(url) {
+        return new Promise((resolve, reject) => {
+            const f = document.createElement('iframe');
+            f.style.cssText = 'position:fixed;left:-10000px;top:0;width:1400px;height:900px;border:0;visibility:hidden';
+            let done = false, poll, to;
+            const finish = (err, d) => {
+                if (done) return;
+                done = true; clearInterval(poll); clearTimeout(to); f.remove();
+                err ? reject(err) : resolve(d);
+            };
+            to = setTimeout(() => finish(new Error('zaman aşımı')), 45000);
+            poll = setInterval(() => {
+                try {
+                    const d = f.contentDocument;
+                    if (!d || d.location.href === 'about:blank' || d.readyState !== 'complete') return;
+                    if (d.querySelector('input[type="password"]')) return finish(new Error('oturum düşmüş, F5 ile giriş yap'));
+                    if (extractFracs(d)) {
+                        clearInterval(poll);
+                        setTimeout(() => {
+                            try { const r = extractFracs(f.contentDocument); r ? finish(null, r) : finish(new Error('satırlar okunamadı')); }
+                            catch (e) { finish(e); }
+                        }, 300);
+                    }
+                } catch (e) { finish(new Error('iframe engellendi')); }
+            }, 300);
+            f.src = url;
+            document.body.appendChild(f);
+        });
+    }
+
+    // v6.10: Fetch ile okunan veri canlı sayfadaki tablolarla eşleşiyor mu? (tablo adı + sütun başlıkları)
+    function fetchedMatchesLive(d) {
+        try {
+            const live = listTables(document);
+            if (!live.length) return false;
+            for (const t of live) {
+                const td = d.tables[t.key];
+                if (!td) return false;
+                if (td.noPlanned) continue;   // Planned bölümü olmayan tablo: karşılaştırılacak başlık yok
+                const keys = new Set(Object.keys(td.planned || {}));
+                const hs = getHeaders(t.table).filter(h => h && /\d{1,2}:\d{2}/.test(h));   // CPT sütunları
+                if (!hs.length) continue;
+                const hit = hs.filter(h => keys.has(h)).length;
+                if (hit / hs.length < 0.8) {
+                    console.info('[Rodeo B/C] fetch başlıkları eşleşmedi (' + t.key + ': ' + hit + '/' + hs.length + '), iframe kullanılacak');
+                    return false;
+                }
+            }
+            return true;
+        } catch (e) { return false; }
+    }
+
+    // v6.10: Önce fetch + DOMParser (sayfa çizilmez, scriptler çalışmaz → Rodeo donmaz).
+    // Yalnızca veri okunamaz ya da başlıklar eşleşmezse eski yöntem: gizli iframe.
+    async function fetchFracs() {
+        const u = new URL(location.href);
+        u.searchParams.set('fracs', 'ALL');
+        let fetchErr = '';
+        try {
+            const r = await fetch(u.toString(), { credentials: 'include' });
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+            doc.querySelectorAll('br').forEach(b => b.replaceWith(' '));   // "Kas 30<br>12:00" → "Kas 30 12:00" (canlı sayfadaki gibi)
+            doc.querySelectorAll('script, style').forEach(x => x.remove());
+            const d = extractFracs(doc);
+            if (d && fetchedMatchesLive(d)) { console.info('[Rodeo B/C] FRACS fetch ile okundu (iframe açılmadı)'); return { data: d }; }
+            fetchErr = d ? 'başlıklar eşleşmedi' : 'PlannedShipment/PredictedCharge satırı yok';
+        } catch (e) { fetchErr = e.message; }
+        try { return { data: await loadInFrame(u.toString()) }; }
+        catch (e) { return { err: 'fetch: ' + fetchErr + ' | iframe: ' + e.message }; }
+    }
+
+    /* ---------- Lagrange: gizli iframe + GM_xmlhttpRequest paralel, ilk gelen kazanır ---------- */
+    function lagrangeViaFrame(start) {
+        return new Promise((resolve, reject) => {
+            const f = document.createElement('iframe');
+            f.setAttribute('aria-hidden', 'true');
+            f.style.cssText = 'position:fixed;left:-10000px;top:0;width:1400px;height:900px;border:0;visibility:hidden';
+            let done = false, lid = null, to = null;
+            const finish = (err, d) => {
+                if (done) return;
+                done = true; clearTimeout(to);
+                if (lid != null) { try { GM_removeValueChangeListener(lid); } catch (e) {} }
+                f.remove(); lagCancel = null;
+                err ? reject(err) : resolve(d);
+            };
+            lagCancel = () => finish(new Error('iptal'));
+            lid = GM_addValueChangeListener('bc_lag_data', (n, o, nv) => {
+                try { const d = JSON.parse(nv); if (d && d.t >= start) finish(null, d); } catch (e) {}
+            });
+            to = setTimeout(() => finish(new Error('iframe: ' + LAG_FRAME_MS / 1000 + ' sn içinde veri gelmedi')), LAG_FRAME_MS);
+            f.src = LAGRANGE_URL;
+            document.body.appendChild(f);
+        });
+    }
+
+    function lagrangeViaXhr() {
+        return new Promise((resolve, reject) => {
+            GM_xmlhttpRequest({
+                method: 'GET', url: LAGRANGE_URL, timeout: LAG_XHR_MS,
+                onload: r => {
+                    try {
+                        if (r.status < 200 || r.status >= 300) throw new Error('HTTP ' + r.status);
+                        const doc = new DOMParser().parseFromString(r.responseText, 'text/html');
+                        if (doc.querySelector('input[type="password"]')) throw new Error('oturum düşmüş görünüyor');
+                        const d = readLagrange(doc);
+                        if (!d) throw new Error('tablo HTML içinde yok (sayfa JS ile çiziliyor olabilir)');
+                        resolve({ t: Date.now(), slots: d.slots });
+                    } catch (e) { reject(new Error('xhr: ' + e.message)); }
+                },
+                onerror: () => reject(new Error('xhr: ağ hatası ya da izin verilmedi')),
+                ontimeout: () => reject(new Error('xhr: zaman aşımı'))
+            });
+        });
+    }
+
+    async function fetchLagrange() {
+        if (lagSlots && Date.now() - lagTime < LAG_FRESH_MS) return;   // yakın zamanda çekildi
+        const start = Date.now();
+        GM_setValue('bc_lag_req', start);
+        try {
+            const d = await Promise.any([lagrangeViaFrame(start), lagrangeViaXhr()]);
+            if (lagCancel) lagCancel();
+            lagSlots = d.slots;
+            lagTime = d.t || Date.now();
+            localStorage.setItem(LAG_CACHE_KEY, JSON.stringify({ t: lagTime, slots: lagSlots }));
+            lagNote = '';
+        } catch (e) {
+            const msgs = e.errors ? e.errors.map(x => x.message) : [e.message];
+            lagNote = msgs.join(' | ');
+            console.warn('[Rodeo B/C] Lagrange okunamadı:', lagNote);
+        } finally {
+            try { GM_setValue('bc_lag_req', 0); } catch (e) {}
+        }
+    }
+
+    /* ---------- Durum bilgisi: ekranda uyarı kutusu yok, yalnızca konsola yazılır ---------- */
+    function renderStatus() {
+        const old = document.getElementById('rodeo-bc-status');
+        if (old) old.remove();
+        const msgs = [];
+        if (fracsNote) msgs.push('FRACS okunamadı: ' + fracsNote);
+        if (predNote) msgs.push(predNote);
+        if (lagNote) msgs.push('Lagrange okunamadı: ' + lagNote);
+        if (msgs.length) console.warn('[Rodeo B/C]', msgs.join(' · '));
+    }
+
+    function checkPred(d) {
+        const miss = Object.keys(d.tables).filter(k => !d.tables[k].hasPred);
+        const noPl = Object.keys(d.tables).filter(k => !d.tables[k].hasPlanned);
+        const parts = [];
+        if (miss.length) parts.push('PredictedCharge satırı yok (C = B): ' + miss.join(', '));
+        if (noPl.length) parts.push('PlannedShipment satırı yok (Planned Subtotal kullanıldı): ' + noPl.join(', '));
+        predNote = parts.join(' · ');
+    }
+
+    /* ---------- Yenileme (sayfa her açıldığında/yenilendiğinde bir kez) ---------- */
+    async function refresh() {
+        if (busy) return;
+        busy = true;
+        const lagP = fetchLagrange();   // FRACS ile paralel
+        const res = await fetchFracs();
+        if (res.data) {
+            localStorage.setItem(CACHE_KEY, JSON.stringify(res.data));
+            fracsNote = '';
+            checkPred(res.data);
+            startInjection(res.data);
+        } else {
+            fracsNote = res.err || 'bilinmeyen hata';
+            console.warn('[Rodeo B/C] FRACS okunamadı:', res.err);
+        }
+        await lagP;
+        renderStatus();
+        busy = false;
+    }
+
+    /* ---------- İlk iki sütunu (etiket + Total) sabitle ----------
+       Satırlardaki hücrelerin GERÇEK sütun numarası (rowspan/colspan hesaba katılarak) 0 ya da 1 ise
+       position:sticky olur (left:0 ve left:ilk sütun genişliği). Arka plan her zaman opaktır. */
+    function opaqueBg(c) {
+        for (const el of [c, c.parentElement, c.closest('table')]) {
+            if (!el) continue;
+            const win = el.ownerDocument.defaultView || window;
+            const bg = win.getComputedStyle(el).backgroundColor || '';
+            const m = /rgba?\(\s*(\d+(?:\.\d+)?)[,\s]+(\d+(?:\.\d+)?)[,\s]+(\d+(?:\.\d+)?)(?:\s*[,/]\s*([\d.]+)(%?))?\s*\)/.exec(bg);
+            if (!m) continue;
+            const a = m[4] === undefined ? 1 : (m[5] ? +m[4] / 100 : +m[4]);
+            if (a <= 0) continue;
+            if (a >= 1) return 'rgb(' + m[1] + ',' + m[2] + ',' + m[3] + ')';
+            const bl = v => Math.round(+v * a + 255 * (1 - a));
+            return 'rgb(' + bl(m[1]) + ',' + bl(m[2]) + ',' + bl(m[3]) + ')';
+        }
+        return '#fff';
+    }
+    function applySticky(table, rowB) {
+        if (!rowB || !rowB.cells[0]) return;
+
+        // Tablo kutusu içerikten dar kaldıysa genişlet (sticky, tablonun bittiği yerde sona erer)
+        const lastCell = rowB.cells[rowB.cells.length - 1];
+        if (lastCell) {
+            const need = Math.ceil(lastCell.getBoundingClientRect().right - table.getBoundingClientRect().left);
+            if (need > table.offsetWidth + 2) table.style.setProperty('min-width', need + 'px', 'important');
+        }
+
+        const w0 = Math.round(rowB.cells[0].getBoundingClientRect().width);
+        if (w0 > 0 && table.style.getPropertyValue('--rc-w0') !== w0 + 'px') table.style.setProperty('--rc-w0', w0 + 'px');
+        const occ = [];
+        for (const r of table.rows) {
+            let col = 0;
+            for (const c of r.cells) {
+                while (occ[col] > 0) col++;
+                const cs = c.colSpan || 1, rs = c.rowSpan || 1;
+                if (cs === 1 && col <= 1) {
+                    const cls = col === 0 ? 'rc-s0' : 'rc-s1';
+                    if (!c.classList.contains(cls)) c.classList.add(cls);
+                    if (!c.dataset.rcBg) { c.style.backgroundColor = opaqueBg(c); c.dataset.rcBg = '1'; }
+                }
+                for (let k = 0; k < cs; k++) occ[col + k] = rs;
+                col += cs;
+            }
+            for (let k = 0; k < occ.length; k++) if (occ[k] > 0) occ[k]--;
+        }
+    }
+
+    /* ---------- Picking ile ReadyToPick arasına CPT başlık satırlarının kopyası ----------
+       Başlık = Planned Subtotal (B) satırından önceki tüm satırlar (tarih satırı + saat satırı).
+       Üstteki orijinal başlığa dokunulmaz; kopyalar ReadyToPick'in hemen üstüne konur.
+       Sitenin oradaki eski "Planned Subtotal" satırı (processTable içinde) gizlenir. */
+    function ensureHdrCopy(table, rowB, idPrefix) {
+        const hdrRows = [];
+        for (const r of table.rows) {
+            if (r === rowB) break;
+            if (r.classList.contains('rc-hdr') || r.classList.contains('rc-row')) continue;
+            hdrRows.push(r);
+        }
+
+        const anchor = findRowLoose('ReadyToPick', table);
+        let olds = [...table.rows].filter(r => r.classList.contains('rc-hdr'));
+        if (!hdrRows.length || !anchor) { olds.forEach(r => r.remove()); return; }
+
+        const sig = hdrRows.map(r => norm(txt(r))).join('¦');
+        if (olds.length !== hdrRows.length || olds[0].dataset.sig !== sig) {
+            olds.forEach(r => r.remove());
+            olds = hdrRows.map((r, k) => {
+                const n = r.cloneNode(true);
+                n.removeAttribute('id');
+                n.querySelectorAll('[id]').forEach(e => e.removeAttribute('id'));
+                n.classList.remove('rc-dup');
+                n.classList.add('rc-hdr');
+                n.querySelectorAll('th,td').forEach(c => {
+                    c.classList.remove('rc-s0', 'rc-s1');
+                    delete c.dataset.rcBg;
+                    c.style.position = ''; c.style.left = ''; c.style.zIndex = ''; c.style.backgroundColor = '';
+                });
+                n.id = idPrefix + '-' + k;
+                return n;
+            });
+            olds[0].dataset.sig = sig;
+        }
+
+        // Sıra ve konum doğru mu? Değilse ReadyToPick'in hemen üstüne diz
+        let ok = true, p = anchor;
+        for (let k = olds.length - 1; k >= 0; k--) {
+            if (p.previousElementSibling !== olds[k]) { ok = false; break; }
+            p = olds[k];
+        }
+        if (!ok) olds.forEach(n => anchor.parentNode.insertBefore(n, anchor));
+    }
+
+    /* ---------- Mola satırı: düzenlenebilir kutular + kilit ---------- */
+    function onBrkInput(e) {
+        const inp = e.target, key = inp.dataset.t, raw = inp.value.trim(), v = parseFloat(raw);
+        if (raw === '' || isNaN(v)) delete brkOv[key]; else brkOv[key] = Math.max(0, v);
+        inp.classList.toggle('manual', Object.prototype.hasOwnProperty.call(brkOv, key));
+        saveBrk();
+        if (rerun) rerun();   // net süre ve /sa değerlerini (tüm tablolarda) hemen güncelle
+    }
+
+    function setBrkCell(td, key, seg, auto, manual) {
+        if (!td) return;
+        let inp = td.querySelector('input');
+        if (!inp) {
+            td.textContent = '';
+            inp = document.createElement('input');
+            inp.type = 'number'; inp.min = '0'; inp.step = '1';
+            inp.className = 'rc-brk-in';
+            inp.addEventListener('input', onBrkInput);
+            inp.addEventListener('keydown', ev => { ev.stopPropagation(); if (ev.key === 'Enter') inp.blur(); });
+            td.appendChild(inp);
+        }
+        inp.dataset.t = key;
+        const title = (manual ? 'Manuel değer. Otomatik: ' + auto + ' dk (Lagrange). Boşaltırsan otomatiğe döner.'
+                              : 'Otomatik (Lagrange): ' + auto + ' dk. Yazarak değiştirebilirsin.');
+        if (inp.title !== title) inp.title = title;
+        inp.classList.toggle('manual', !!manual);
+        if (document.activeElement !== inp) {   // yazarken üzerine yazma
+            const v = String(Math.round(seg * 100) / 100);
+            if (inp.value !== v) inp.value = v;
+        }
+    }
+
+    function clearBrkCell(td) {
+        if (td && td.firstChild) td.textContent = '';
+    }
+
+    function ensureLockBox(row) {
+        const l = row.cells[0];
+        if (!l) return;
+        let chk = l.querySelector('input');
+        if (!chk) {
+            l.textContent = '';
+            l.appendChild(document.createTextNode('Mola (dk)'));
+            const lb = document.createElement('label');
+            lb.className = 'rc-lock';
+            lb.title = '🔒 işaretliyse sayfa yenilenince senin yazdığın mola değerleri korunur; işaretli değilse otomatik (Lagrange) veri tekrar gelir.';
+            chk = document.createElement('input');
+            chk.type = 'checkbox';
+            chk.addEventListener('change', () => { brkLock = chk.checked; saveBrk(); if (rerun) rerun(); });
+            lb.appendChild(chk);
+            lb.appendChild(document.createTextNode('🔒'));
+            l.appendChild(lb);
+        }
+        if (chk.checked !== brkLock) chk.checked = brkLock;
+    }
+
+    /* ---------- Saatlik ihtiyaç satırları: (F) ve (G) ÷ kalan süre ---------- */
+    function updateRateRows(afterRow, headers, colCount, cumF, cumG, ids) {
+        const rowF = ensureRow(ids.f, SPEC.RF, afterRow, colCount);
+        const rowG = ensureRow(ids.g, SPEC.RG, rowF, colCount);
+        const rowM = ensureRow(ids.m, SPEC.BRK, rowG, colCount);
+        const rowN = ensureRow(ids.n, SPEC.NET, rowM, colCount);
+        ensureLockBox(rowM);
+        const times = colTimes(headers, colCount);
+        const ref = Math.floor(Date.now() / MIN_MS) * MIN_MS;   // dakikaya yuvarla
+        const warn = lagSlots ? '' : ' ⚠';
+        let prevAuto = 0, cumBrk = 0, anyManual = false;   // mola: CPT'ler arası dilimlerin toplamı (kümülatif)
+
+        for (let i = 1; i < colCount; i++) {
+            const info = netTime(times[i], ref, lagSlots);
+            let tF = '', tG = '', tN = '', hF = '', hG = '', hN = '';
+            if (info) {
+                const auto = Math.max(0, Math.round(info.brk - prevAuto));   // Lagrange'dan gelen dilim
+                prevAuto = info.brk;
+                const key = String(times[i]);
+                const manual = Object.prototype.hasOwnProperty.call(brkOv, key);
+                const seg = manual ? brkOv[key] : auto;
+                if (manual) anyManual = true;
+                cumBrk += seg;
+                setBrkCell(rowM.cells[i], key, seg, auto, manual);
+                const netEff = info.gross - UTIL_CUTOFF_MIN - cumBrk;
+                hN = "CPT'ye " + fmtHM(info.gross) + ' − ' + UTIL_CUTOFF_MIN + ' dk − ' + Math.round(cumBrk) + ' dk mola' +
+                     (anyManual ? ' (manuel düzenleme dahil)' : '') +
+                     (lagSlots ? '' : ' (Lagrange verisi yok, otomatik mola 0 sayıldı)');
+                if (netEff > 0) {
+                    const nh = netEff / 60;
+                    const F = cumF[i] || 0, G = cumG[i] || 0;
+                    tN = fmtHM(netEff) + warn;
+                    tF = fmtNum(Math.ceil(F / nh));
+                    tG = fmtNum(Math.ceil(G / nh));
+                    hF = '(F) ' + fmtNum(F) + ' ÷ ' + nh.toFixed(2) + ' sa';
+                    hG = '(G) ' + fmtNum(G) + ' ÷ ' + nh.toFixed(2) + ' sa';
+                } else {
+                    tN = tF = tG = '–';   // CPT'ye son 15 dk (ya da molalarla süre bitti)
+                }
+            } else {
+                clearBrkCell(rowM.cells[i]);   // geçmiş CPT ya da Total sütunu: mola kutusu yok
+            }
+            setCell(rowF, i, tF, hF);
+            setCell(rowG, i, tG, hG);
+            setCell(rowN, i, tN, hN);
+        }
+    }
+
+    /* ---------- Her tablo için B, C ve /sa satırlarını yaz ---------- */
+    function startInjection(data) {
+        injData = data;
+        if (injStarted) return;
+        injStarted = true;
+
+        const cellNum = (row, i) => row && row.cells[i] ? num(row.cells[i].innerText) : 0;
+
+        const processTable = (d, { table, row: rowB, key, idx }) => {
+            const td = (d.tables && d.tables[key]) || (!rowB ? { planned: {}, predicted: {}, noPlanned: true } : null);
+            if (!td) return null;
+            if (!rowB) rowB = ensureSynthB(table, idx);   // v6.11: Planned bölümü olmayan tablo
+            if (!rowB) return null;
+            const ids = ROW_IDS(idx);
+            const headers = getHeaders(table);
+            const n = rowB.cells.length;
+
+            // Bu tabloya ait olmayan bizim satırları sil (kopyalanmış olabilir), yoksa her satır iki kez görünür
+            const own = [ids.c, ids.f, ids.g, ids.m, ids.n];
+            table.querySelectorAll('tr.rc-row, tr.rc-hdr').forEach(tr => {
+                if (tr.closest('table') !== table) return;
+                if (own.indexOf(tr.id) < 0 && !tr.id.startsWith(ids.h + '-')) tr.remove();
+            });
+
+            table.classList.add('rodeo-wide');
+
+            // Picking bölümündeki sitenin kendi "Planned Subtotal" satırı: gizle (yerine saat başlığı kopyası gelir)
+            for (const r of table.rows) {
+                if (r === rowB || r.classList.contains('rc-dup')) continue;
+                const c0 = r.cells[0];
+                if (!c0) continue;
+                if (norm(c0.textContent).replace(/^\([A-Z]\)\s*/, '') === 'Planned Subtotal') r.classList.add('rc-dup');
+            }
+
+            // (B) Planned Subtotal: FRACS=ALL değerleriyle değiştirilir, satır yeşil tonda
+            if (!rowB.classList.contains('rc-b')) rowB.classList.add('rc-b');
+            rowB.style.backgroundColor = GRP.b.bg;
+            if (!rowB.cells[0].classList.contains('rc-label')) rowB.cells[0].classList.add('rc-label');
+            if (rowB.cells[0].innerText.trim() !== '(B) Planned Subtotal') rowB.cells[0].innerText = '(B) Planned Subtotal';
+            for (let i = 1; i < n; i++) {
+                const hk = headers[i] || `idx_${i}`;
+                const v = td.planned[hk];
+                if (v !== undefined && rowB.cells[i].innerText.trim() !== v) rowB.cells[i].innerText = v;
+            }
+
+            // (C) Expected New Charge + (F)/(G) kümülatifleri
+            const rowC = ensureRow(ids.c, SPEC.C, rowB, n);
+            const pickRow = findRow('Picking Subtotal', table);
+            const wipRow = findRow('WorkInProgress Subtotal', table);
+            const cumF = {}, cumG = {};
+            let cf = 0, cg = 0, grand = 0, totalIdx = -1;
+            for (let i = 1; i < n; i++) {
+                const hk = headers[i] || `idx_${i}`;
+                if (/^total$/i.test(hk)) { totalIdx = i; continue; }
+                const planned = num(td.planned[hk]);
+                const expected = Math.max(planned, num(td.predicted[hk]));
+                grand += expected;
+                setCell(rowC, i, fmtNum(expected));
+                // v6.11: Picking / WorkInProgress bölümü yoksa (o tabloda iş yok) 0 sayılır
+                const pick = cellNum(pickRow, i), wip = cellNum(wipRow, i);
+                cf += planned + pick + wip;             // (F) Cumulative Units Without New Charge
+                cg += pick + wip + expected;            // (G) Cumulative Projected Units
+                cumF[i] = cf; cumG[i] = cg;
+            }
+            if (totalIdx > 0) setCell(rowC, totalIdx, fmtNum(grand));
+
+            updateRateRows(rowC, headers, n, cumF, cumG, ids);
+
+            ensureHdrCopy(table, rowB, ids.h);   // Picking ile ReadyToPick arasına CPT başlığı
+            applySticky(table, rowB);            // ilk iki sütun sabit
+            return true;
+        };
+
+        const process = () => {
+            const d = injData;
+            if (!d || !d.tables) return;
+            const list = listTables(document);
+            markClones(list);
+            if (!list.length) return;
+            ensureStyle();
+            list.forEach(t => {
+                try { processTable(d, t); }
+                catch (e) { console.error('[Rodeo B/C]', t.key, e); }
+            });
+        };
+
+        rerun = process;
+        process();
+        // v6.9: 500 ms yerine 2 sn; sekme arka plandayken hiç çalışmaz (her turda tüm tablolar yeniden okunuyordu)
+        setInterval(() => { if (!document.hidden) process(); }, 2000);
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) { try { process(); } catch (e) {} } });
+
+        // Kaydırırken site klonu yeniden gösterirse hemen gizle
+        let raf = 0, tm = 0;
+        window.addEventListener('scroll', () => {
+            if (!raf) raf = requestAnimationFrame(() => {
+                raf = 0;
+                cloneWraps.forEach(el => { if (el.isConnected && !el.classList.contains('rc-clone')) el.classList.add('rc-clone'); });
+            });
+            if (!tm) tm = setTimeout(() => { tm = 0; try { process(); } catch (e) {} }, 400);
+        }, { capture: true, passive: true });
+    }
+
+    /* ---------- Başlat ---------- */
+    try {
+        const saved = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null');
+        if (saved && saved.tables) { checkPred(saved); startInjection(saved); }
+    } catch (e) {}
+    // v6.9: gizli fracs=ALL iframe'i sayfa tamamen yüklendikten ve tarayıcı boşa çıktıktan sonra açılır
+    // (önbellekteki veri yukarıda hemen çizildiği için ekranda bekleme olmaz)
+    const startRefresh = () => {
+        const go = () => setTimeout(refresh, 1500);
+        if ('requestIdleCallback' in window) requestIdleCallback(go, { timeout: 5000 }); else go();
+    };
+    if (document.readyState === 'complete') startRefresh();
+    else window.addEventListener('load', startRefresh, { once: true });
+})();
