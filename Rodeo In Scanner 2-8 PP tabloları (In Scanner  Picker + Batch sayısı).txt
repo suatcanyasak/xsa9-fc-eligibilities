@@ -1,0 +1,1900 @@
+// ==UserScript==
+// @name         Rodeo In Scanner [2/8] - PP tabloları (In Scanner / Picker + Batch sayısı)
+// @namespace    rodeo-in-scanner-separate-pp
+// @version      27.8
+// @description  Process Path tablolarına ve Total tablosuna In Scanner / Picker rozetleri ekler; Batch Sayısı (Active/Ready) tablosunu Rate tablosunun sağına, üst kenara hizalı koyar (sayfa açılır açılmaz sabit boyutta görünür, veri sonradan dolar). Konumu diğer scriptlere bağlı değildir. v27.4: FRACS'ın gizli fracs=ALL iframe'inde çalışmaz; Transfer'in Trans iframe'inde yalnızca rozetleri ekler. v27.7: Rate tablosu yoksa Batch tablosu sayfanın üstüne binmez; asıl "Process Path based Work Pool by ExSD" başlığının üstündeki ortak panele (Picker tablosuyla yan yana) yerleşir. v27.8: PPHOV ve PPHOVLarge eklendi. Batch Sayısı tablosunda da HOV satırları var.
+// @author       Suat Can Yasak
+// @match        https://rodeo-dub.amazon.com/*/ExSD*
+// @match        https://rodeo-iad.amazon.com/*/ExSD*
+// @match        https://rodeo-nrt.amazon.com/*/ExSD*
+// @match        https://rodeo.eu.aftx.amazonoperations.app/*/ExSD*
+// @match        https://rodeo.na.aftx.amazonoperations.app/*/ExSD*
+// @match        https://rodeo.jp.aftx.amazonoperations.app/*/ExSD*
+// @grant        GM_addStyle
+// @run-at       document-end
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    const SCRIPT_ID = 'RodeoSeparatePPInScanner';
+    const MOD = 'PP Tabloları';
+
+    GM_addStyle(`
+        .${SCRIPT_ID}-value {
+            display: block;
+            margin-top: 1px;
+            padding: 1px 3px;
+            font-size: 10px;
+            line-height: 11px;
+            font-weight: 700;
+            border-radius: 2px;
+            cursor: pointer;
+            white-space: normal;
+        }
+        .${SCRIPT_ID}-value-line {
+            display: block;
+            white-space: nowrap;
+        }
+        .${SCRIPT_ID}-value.zero {
+            opacity: .45;
+            background: transparent;
+        }
+        .${SCRIPT_ID}-value.has-data {
+            background: #abf7b1;
+        }
+        .${SCRIPT_ID}-total-value {
+            display: block;
+            margin-top: 1px;
+            padding: 1px 3px;
+            font-size: 10px;
+            line-height: 12px;
+            font-weight: 700;
+            border-radius: 2px;
+            cursor: pointer;
+        }
+        .${SCRIPT_ID}-total-value.has-data {
+            background: #abf7b1;
+            color: #145a24;
+        }
+        .${SCRIPT_ID}-total-value.zero {
+            opacity: .45;
+            background: transparent;
+            color: inherit;
+        }
+        .${SCRIPT_ID}-summary-total {
+            font-weight: 700;
+            padding-left: 8px;
+            border-left: 1px solid #aaa;
+        }
+        #${SCRIPT_ID}-right-table {
+            border-collapse: collapse;
+            background: #fff;
+        }
+        #${SCRIPT_ID}-right-table th,
+        #${SCRIPT_ID}-right-table td {
+            border: 1px solid #ddd;
+            padding: 6px 7px;
+            white-space: nowrap;
+            font-size: 13px;
+            line-height: 17px;
+        }
+        #${SCRIPT_ID}-right-table th {
+            position: sticky;
+            top: 0;
+            z-index: 3;
+            background: #04aa6d;
+            color: #fff;
+            text-align: left;
+            cursor: pointer;
+            user-select: none;
+        }
+        #${SCRIPT_ID}-right-table th::after,
+        #${SCRIPT_ID}-detail th::after,
+        .${SCRIPT_ID}-native-sortable::after {
+            content: ' ↕';
+            opacity: .65;
+            font-size: 10px;
+        }
+        #${SCRIPT_ID}-right-table tr:nth-child(even) {
+            background: #f2f2f2;
+        }
+        #${SCRIPT_ID}-right-table tr:hover {
+            background: #ddd;
+        }
+        #${SCRIPT_ID}-detail {
+            position: fixed;
+            left: 50%;
+            top: 50%;
+            transform: translate(-50%, -50%);
+            width: min(96vw, 1600px);
+            max-width: calc(100vw - 24px);
+            height: auto;
+            max-height: calc(100vh - 24px);
+            overflow: auto;
+            overscroll-behavior: contain;
+            z-index: 1000000;
+            background: #fff;
+            border: 1px solid #555;
+            box-shadow: 0 6px 28px rgba(0,0,0,.35);
+            font-family: Arial, Helvetica, sans-serif;
+            font-size: 13px;
+            box-sizing: border-box;
+        }
+        #${SCRIPT_ID}-detail::-webkit-scrollbar {
+            width: 10px;
+            height: 10px;
+        }
+        #${SCRIPT_ID}-detail::-webkit-scrollbar-thumb {
+            background: #9aa7b1;
+            border-radius: 8px;
+        }
+        #${SCRIPT_ID}-detail::-webkit-scrollbar-track {
+            background: #eef2f5;
+        }
+        #${SCRIPT_ID}-detail::before {
+            content: '';
+            position: fixed;
+            inset: 0;
+            z-index: -1;
+            background: rgba(0,0,0,.12);
+        }
+        #${SCRIPT_ID}-detail-head {
+            position: sticky;
+            top: 0;
+            display: flex;
+            min-height: 38px;
+            gap: 20px;
+            align-items: center;
+            padding: 7px 10px;
+            background: #04aa6d;
+            color: #fff;
+            z-index: 2;
+        }
+        #${SCRIPT_ID}-detail-head button {
+            margin-left: auto;
+            border: 0;
+            background: transparent;
+            color: #fff;
+            font-size: 22px;
+            cursor: pointer;
+        }
+        #${SCRIPT_ID}-detail-summary {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px 14px;
+            padding: 6px 10px;
+            background: #f3f3f3;
+            border-bottom: 1px solid #ddd;
+            white-space: nowrap;
+        }
+        #${SCRIPT_ID}-detail-summary .${SCRIPT_ID}-summary-item,
+        #${SCRIPT_ID}-detail-summary .${SCRIPT_ID}-summary-total {
+            display: inline-block;
+        }
+        #${SCRIPT_ID}-detail table {
+            width: 100%;
+            max-width: 100%;
+            border-collapse: collapse;
+            table-layout: fixed;
+        }
+        #${SCRIPT_ID}-detail th,
+        #${SCRIPT_ID}-detail td {
+            border: 1px solid #ddd;
+            padding: 6px 7px;
+            white-space: normal;
+            overflow-wrap: anywhere;
+            word-break: break-word;
+            vertical-align: top;
+            line-height: 16px;
+        }
+        #${SCRIPT_ID}-detail th {
+            background: #04aa6d;
+            color: #fff;
+            text-align: left;
+            font-size: 12px;
+        }
+        #${SCRIPT_ID}-detail td {
+            font-size: 12px;
+        }
+        #${SCRIPT_ID}-detail th:nth-child(1),
+        #${SCRIPT_ID}-detail td:nth-child(1) { width: 10%; }
+        #${SCRIPT_ID}-detail th:nth-child(2),
+        #${SCRIPT_ID}-detail td:nth-child(2) { width: 9%; }
+        #${SCRIPT_ID}-detail th:nth-child(3),
+        #${SCRIPT_ID}-detail td:nth-child(3) { width: 11%; }
+        #${SCRIPT_ID}-detail th:nth-child(4),
+        #${SCRIPT_ID}-detail td:nth-child(4) { width: 8%; text-align: center; }
+        #${SCRIPT_ID}-detail th:nth-child(5),
+        #${SCRIPT_ID}-detail td:nth-child(5) { width: 22%; }
+        #${SCRIPT_ID}-detail th:nth-child(6),
+        #${SCRIPT_ID}-detail td:nth-child(6) { width: 13%; }
+        #${SCRIPT_ID}-detail th:nth-child(7),
+        #${SCRIPT_ID}-detail td:nth-child(7) { width: 13%; }
+        #${SCRIPT_ID}-detail th:nth-child(8),
+        #${SCRIPT_ID}-detail td:nth-child(8) { width: 8%; }
+        #${SCRIPT_ID}-detail th:nth-child(9),
+        #${SCRIPT_ID}-detail td:nth-child(9) { width: 6%; }
+        @media (max-width: 1000px) {
+            #${SCRIPT_ID}-detail {
+                width: calc(100vw - 12px);
+                max-width: calc(100vw - 12px);
+            }
+
+            #${SCRIPT_ID}-detail-head {
+                flex-wrap: wrap;
+                gap: 6px 12px;
+            }
+        }
+        #${SCRIPT_ID}-diagnostic {
+            position: fixed;
+            bottom: 5px;
+            right: 5px;
+            z-index: 1000001;
+            padding: 4px 7px;
+            font: 11px Arial, sans-serif;
+            background: #fff;
+            border: 1px solid #777;
+            box-shadow: 0 2px 8px rgba(0,0,0,.25);
+        }
+        /* Batch tablosu kabı: Rate tablosunun sağında, üst kenara hizalı (mutlak konum, JS ayarlar).
+           Konum bulunana kadar görünmez ama boyutu ölçülebilir. */
+        #${SCRIPT_ID}-page-batch-info-wrap {
+            position: absolute;
+            left: 0;
+            top: 0;
+            visibility: hidden;
+            z-index: 9000;
+        }
+        /* v27.6: Rate tablosu yokken sayfa akışı içinde (üstüne binmez, altındakileri aşağı iter) */
+        #${SCRIPT_ID}-page-batch-info-wrap.inflow {
+            position: static;
+            display: inline-block;
+            visibility: visible;
+            margin: 0;
+            z-index: auto;
+            order: 1;
+        }
+        /* Sabit boyut: sütun genişlikleri colgroup'ta sabit, başlık metni hiç değişmez */
+        #${SCRIPT_ID}-page-batch-info-table {
+            table-layout: fixed;
+            width: 330px;
+            border-collapse: collapse;
+            font-family: Arial, Helvetica, sans-serif;
+            font-size: 12px;
+            line-height: 14px;
+            background: #fff;
+            box-shadow: 0 1px 4px rgba(0,0,0,.12);
+            border: 1px solid #cbd7e2;
+        }
+        #${SCRIPT_ID}-page-batch-info-table th,
+        #${SCRIPT_ID}-page-batch-info-table td {
+            border: 1px solid #cbd7e2;
+            padding: 2px 6px;
+            text-align: center;
+            white-space: nowrap;
+            overflow: hidden;
+        }
+        #${SCRIPT_ID}-page-batch-info-table th {
+            background: #eef3f7;
+            color: #5c7185;
+            font-weight: 700;
+            font-size: 11px;
+        }
+        #${SCRIPT_ID}-page-batch-info-table th:first-child,
+        #${SCRIPT_ID}-page-batch-info-table td:first-child {
+            text-align: left;
+            font-weight: 700;
+            color: #30495d;
+        }
+        /* Veri henüz gelmediyse rakamlar soluk görünür (boyut değişmez) */
+        #${SCRIPT_ID}-page-batch-info-table.loading td:not(:first-child) {
+            opacity: .35;
+        }
+        .${SCRIPT_ID}-page-batch-info-total {
+            background: #eef5f2;
+            font-weight: 800;
+            color: #145a24;
+        }
+        .${SCRIPT_ID}-page-batch-info-grand-total td {
+            background: #e3f0ea;
+            color: #145a24;
+            font-weight: 800;
+            border-top: 2px solid #b8dfcf;
+        }
+`);
+
+    // ==============================================================
+    // BUS: scriptler arası veri paylaşımı (DOM üzerinden; yükleme sırasından bağımsız)
+    // ==============================================================
+    const Bus = {
+        pub(topic, value) {
+            const id = '__rodeoBus_' + topic;
+            let el = document.getElementById(id);
+            if (!el) {
+                el = document.createElement('script');
+                el.type = 'application/json';
+                el.id = id;
+                (document.head || document.documentElement).appendChild(el);
+            }
+            el.textContent = JSON.stringify(value === undefined ? null : value);
+            document.dispatchEvent(new Event('rodeo-bus:' + topic));
+        },
+        get(topic) {
+            const el = document.getElementById('__rodeoBus_' + topic);
+            if (!el) return undefined;
+            try { return JSON.parse(el.textContent); } catch { return undefined; }
+        },
+        sub(topic, cb) {
+            const run = () => {
+                const v = Bus.get(topic);
+                if (v !== undefined) {
+                    try { cb(v); } catch (e) { console.error(`[${SCRIPT_ID}:${MOD}] ${topic}`, e); }
+                }
+            };
+            document.addEventListener('rodeo-bus:' + topic, run);
+            run();
+        }
+    };
+
+    function diagnostic(message, error = false) {
+        if (!error) {
+            console.log(`[${SCRIPT_ID}:${MOD}] ${message}`);
+            const b = document.getElementById(`${SCRIPT_ID}-diagnostic`);
+            const l = b && b.querySelector(`[data-mod="${MOD}"]`);
+            if (l) { l.remove(); if (!b.children.length) b.remove(); }
+            return;
+        }
+        let box = document.getElementById(`${SCRIPT_ID}-diagnostic`);
+        if (!box) {
+            box = document.createElement('div');
+            box.id = `${SCRIPT_ID}-diagnostic`;
+            box.style.cssText = 'position:fixed;bottom:5px;right:5px;z-index:1000001;padding:4px 7px;font:11px Arial,sans-serif;background:#fff;border:1px solid #777;box-shadow:0 2px 8px rgba(0,0,0,.25);max-width:460px';
+            (document.body || document.documentElement).appendChild(box);
+        }
+        let line = box.querySelector(`[data-mod="${MOD}"]`);
+        if (!line) {
+            line = document.createElement('div');
+            line.dataset.mod = MOD;
+            box.appendChild(line);
+        }
+        line.textContent = `${MOD}: ${message}`;
+        line.style.color = error ? '#b00000' : '#111';
+        console.log(`[${SCRIPT_ID}:${MOD}] ${message}`);
+    }
+
+    let region = '';
+    let region2 = '';
+    let fcName = '';
+
+    function clean(value) {
+        return String(value ?? '')
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
+
+    function number(value) {
+        const n = parseInt(
+            String(value ?? '').replace(/,/g, ''),
+            10
+        );
+
+        return Number.isFinite(n) ? n : 0;
+    }
+
+    function esc(value) {
+        return String(value ?? '')
+            .replaceAll('&', '&amp;')
+            .replaceAll('<', '&lt;')
+            .replaceAll('>', '&gt;')
+            .replaceAll('"', '&quot;');
+    }
+
+    function parseRodeoUrl() {
+        let match = location.href.match(
+            /https:\/\/rodeo-(.*?)\.amazon\.com\/(.*?)\/(.*?)(?:\?|$)/
+        );
+
+        if (match) {
+            region = match[1];
+            fcName = match[2];
+
+            region2 = ({
+                dub: 'eu',
+                iad: 'na',
+                nrt: 'jp'
+            })[region];
+
+            return !!region2 && !!fcName;
+        }
+
+        match = location.href.match(
+            /https:\/\/rodeo\.(.*?)\.aftx\.amazonoperations\.app\/(.*?)\/(.*?)(?:\?|$)/
+        );
+
+        if (match) {
+            region2 = match[1];
+            fcName = match[2];
+
+            region = ({
+                eu: 'dub',
+                na: 'iad',
+                jp: 'nrt'
+            })[region2];
+
+            return !!region2 && !!fcName;
+        }
+
+        return false;
+    }
+
+    const TARGET_PPS = [
+        'PPSingles',
+        'PPMultiSmallMPPB',
+        'PPMultiNonSort',
+        'PPHOV',
+        'PPHOVLarge',
+        'PPGiftWrapSingles',
+        'PPGiftWrap'
+    ];
+
+    let dataVersion = 0;
+    const __memoCache = new Map();
+    function memo(key, producer) {
+        const fullKey = `${dataVersion}::${key}`;
+        if (__memoCache.has(fullKey)) return __memoCache.get(fullKey);
+        const value = producer();
+        __memoCache.set(fullKey, value);
+        return value;
+    }
+
+    let inScannerData = [];
+    let inScannerStatsIndex = null;
+    let ppTables = [];
+    let pnypMatrix = {};
+    let expandedPNYPRows = [];
+    let rowSyncFrame = 0;
+    let tablesReady = false;
+    const BATCH_INFO_PROCESS_PATHS = ['PPMultiSmallMPPB', 'PPMultiNonSort', 'PPHOV', 'PPHOVLarge'];
+    const emptyBatchSums = () => Object.fromEntries(BATCH_INFO_PROCESS_PATHS.map(pp => [pp, 0]));
+    let batchInfoData = {
+        Active: { ...emptyBatchSums(), loaded: false },
+        Ready:  { ...emptyBatchSums(), loaded: false }
+    };
+    let batchInfoLoaded = false;
+
+    function invalidateCaches() {
+        dataVersion++;
+        __memoCache.clear();
+        inScannerStatsIndex = null;
+    }
+    function titleFromNearbyElement(table) {
+        let node = table;
+
+        for (let level = 0; level < 6; level++) {
+            const parent =
+                node.parentElement;
+
+            if (!parent) break;
+
+            const candidates = [
+                ...parent.children
+            ];
+
+            const tableIndex =
+                candidates.indexOf(node);
+
+            for (
+                let i = tableIndex - 1;
+                i >= 0;
+                i--
+            ) {
+                const candidate =
+                    candidates[i];
+
+                const value =
+                    clean(candidate.innerText);
+
+                if (
+                    TARGET_PPS.includes(value)
+                ) {
+                    return value;
+                }
+
+                if (
+                    /^PP[A-Za-z0-9]+$/.test(value)
+                ) {
+                    return value;
+                }
+            }
+
+            node = parent;
+        }
+
+        const headings =
+            document.querySelectorAll(
+                'h1,h2,h3,h4,h5,h6,.process-path-title'
+            );
+
+        const tableRect =
+            table.getBoundingClientRect();
+
+        let best = '';
+        let distance = Infinity;
+
+        headings.forEach(heading => {
+            const value =
+                clean(heading.innerText);
+
+            const rect =
+                heading.getBoundingClientRect();
+
+            if (
+                /^PP[A-Za-z0-9]+$/.test(value) &&
+                rect.bottom <= tableRect.top
+            ) {
+                const d =
+                    tableRect.top -
+                    rect.bottom;
+
+                if (d < distance) {
+                    distance = d;
+                    best = value;
+                }
+            }
+        });
+
+        return best;
+    }
+
+    function findProcessPathTables() {
+        const found = [];
+
+        document
+            .querySelectorAll('table')
+            .forEach(table => {
+
+                if (
+                    table.id ===
+                    `${SCRIPT_ID}-right-table`
+                ) {
+                    return;
+                }
+
+                const tableText =
+                    clean(table.innerText);
+
+                if (
+                    !tableText.includes(
+                        'PickingNotYetPicked'
+                    )
+                ) {
+                    return;
+                }
+
+                const pp =
+                    titleFromNearbyElement(
+                        table
+                    );
+
+                if (!pp) return;
+
+                if (
+                    TARGET_PPS.includes(pp) ||
+                    /^PP[A-Za-z0-9]+$/.test(pp)
+                ) {
+                    found.push({
+                        table,
+                        pp
+                    });
+                }
+            });
+
+        const unique = [];
+        const seen = new Set();
+
+        for (const item of found) {
+            if (seen.has(item.table)) continue;
+
+            seen.add(item.table);
+            unique.push(item);
+        }
+
+        unique.sort((a, b) => {
+            const ai =
+                TARGET_PPS.indexOf(a.pp);
+
+            const bi =
+                TARGET_PPS.indexOf(b.pp);
+
+            if (ai === -1 && bi === -1) {
+                return 0;
+            }
+
+            if (ai === -1) return 1;
+            if (bi === -1) return -1;
+
+            return ai - bi;
+        });
+
+        return unique;
+    }
+
+    function getHeaderCells(table) {
+        const rows =
+            table.querySelectorAll('tr');
+
+        if (!rows.length) return [];
+
+        let headerRow = null;
+
+        for (const row of rows) {
+            const text =
+                clean(row.innerText);
+
+            if (
+                text.startsWith('Planned') ||
+                text.includes('Planned')
+            ) {
+                headerRow = row;
+                break;
+            }
+        }
+
+        if (!headerRow) {
+            headerRow = rows[0];
+        }
+
+        return Array.from(
+            headerRow.querySelectorAll(
+                'th,td'
+            )
+        );
+    }
+
+    function parseHeaderDate(value) {
+        let text =
+            clean(value)
+                .replace(/\s+/g, ' ');
+
+        const match =
+            text.match(
+                /^([A-Za-zÇĞİÖŞÜçğıöşü]+)\s+(\d{1,2})\s+(\d{1,2}):(\d{2})$/
+            );
+
+        if (!match) return '';
+
+        const monthMap = {
+            jan: 0, january: 0, oca: 0, ocak: 0,
+            feb: 1, february: 1, şub: 1, sub: 1, şubat: 1, subat: 1,
+            mar: 2, march: 2, mart: 2,
+            apr: 3, april: 3, nis: 3, nisan: 3,
+            may: 4, mayıs: 4, mayis: 4,
+            jun: 5, june: 5, haz: 5, haziran: 5,
+            jul: 6, july: 6, tem: 6, temmuz: 6,
+            aug: 7, august: 7, ağu: 7, agu: 7, ağustos: 7, agustos: 7,
+            sep: 8, september: 8, eyl: 8, eylül: 8,
+            oct: 9, october: 9, eki: 9, ekim: 9,
+            nov: 10, november: 10, kas: 10, kasım: 10, kasim: 10,
+            dec: 11, december: 11, ara: 11, aralık: 11, aralik: 11
+        };
+
+        const month =
+            monthMap[
+                match[1].toLowerCase()
+            ];
+
+        if (month === undefined) {
+            return '';
+        }
+
+        const year =
+            new Date().getFullYear();
+
+        const date =
+            new Date(
+                year,
+                month,
+                number(match[2]),
+                number(match[3]),
+                number(match[4]),
+                0,
+                0
+            );
+
+        if (
+            Number.isNaN(
+                date.getTime()
+            )
+        ) {
+            return '';
+        }
+
+        return String(
+            Math.floor(
+                date.getTime() / 1000
+            )
+        );
+    }
+
+    function getCPTListFromTable(table) {
+        const headers = getHeaderCells(table);
+        const result = [];
+        let activeDate = null;
+
+        headers.forEach((cell, index) => {
+            if (index < 2) return;
+
+            const raw = clean(cell.innerText)
+                .replace(/\s+/g, ' ')
+                .trim();
+
+            if (!raw) return;
+
+            const full = raw.match(
+                /^([A-Za-zÇĞİÖŞÜçğıöşü]+)\s+(\d{1,2})\s+(\d{1,2}):(\d{2})$/
+            );
+
+            if (full) {
+                const cpt = parseHeaderDate(raw);
+
+                if (cpt) {
+                    activeDate = {
+                        monthText: `${full[1]} ${full[2]}`
+                    };
+
+                    result.push({
+                        index,
+                        epoch: cpt,
+                        text: raw
+                    });
+                }
+
+                return;
+            }
+
+            const dateOnly = raw.match(
+                /^([A-Za-zÇĞİÖŞÜçğıöşü]+)\s+(\d{1,2})$/
+            );
+
+            if (dateOnly) {
+                activeDate = {
+                    monthText: `${dateOnly[1]} ${dateOnly[2]}`
+                };
+                return;
+            }
+
+            const timeOnly = raw.match(
+                /^(\d{1,2}):(\d{2})$/
+            );
+
+            if (
+                timeOnly &&
+                activeDate
+            ) {
+                const cpt = parseHeaderDate(
+                    `${activeDate.monthText} ${raw}`
+                );
+
+                if (cpt) {
+                    result.push({
+                        index,
+                        epoch: cpt,
+                        text: `${activeDate.monthText} ${raw}`
+                    });
+                }
+            }
+        });
+
+        return result;
+    }
+
+    function findPNYPRow(table) {
+        for (
+            const row of table.querySelectorAll(
+                'tr'
+            )
+        ) {
+            const first =
+                row.querySelector(
+                    'th:first-child,td:first-child'
+                );
+
+            const label =
+                clean(first?.innerText);
+
+            if (
+                label ===
+                'PickingNotYetPicked'
+            ) {
+                return row;
+            }
+        }
+
+        return null;
+    }
+
+    function buildPNYPData() {
+        pnypMatrix = {};
+
+        for (const entry of ppTables) {
+            const {
+                table,
+                pp
+            } = entry;
+
+            const row = findPNYPRow(table);
+
+            if (!row) {
+                console.warn(
+                    `[${SCRIPT_ID}] No PickingNotYetPicked row in ${pp}`
+                );
+                continue;
+            }
+
+            const cpts = getCPTListFromTable(table);
+            const cells = Array.from(
+                row.querySelectorAll('th,td')
+            );
+
+            if (!pnypMatrix[pp]) {
+                pnypMatrix[pp] = {};
+            }
+
+            cpts.forEach(item => {
+                const cell = cells[item.index];
+                if (!cell) return;
+
+                pnypMatrix[pp][item.epoch] =
+                    number(cell.innerText);
+            });
+        }
+
+        window.__rodeoSeparatePNYP = pnypMatrix;
+    }
+
+    function firstCellText(row) {
+        const cell = row?.querySelector(
+            ':scope > th:first-child, :scope > td:first-child'
+        );
+
+        return clean(cell?.innerText);
+    }
+
+    function getNearestScrollableParent(element) {
+        let node = element?.parentElement;
+
+        while (node && node !== document.body) {
+            const style = window.getComputedStyle(node);
+            const scrollY =
+                /(auto|scroll|overlay)/.test(style.overflowY) &&
+                node.scrollHeight > node.clientHeight;
+            const scrollX =
+                /(auto|scroll|overlay)/.test(style.overflowX) &&
+                node.scrollWidth > node.clientWidth;
+
+            if (scrollY || scrollX) {
+                return node;
+            }
+
+            node = node.parentElement;
+        }
+
+        return document.body;
+    }
+
+    function findMatchingRowsForHeight(sourceRow) {
+        const label = firstCellText(sourceRow);
+        if (!label) return [];
+
+        const rows = new Set([sourceRow]);
+        const scrollParent =
+            getNearestScrollableParent(sourceRow);
+
+        const localRows =
+            scrollParent.querySelectorAll('tr');
+
+        localRows.forEach(row => {
+            if (row === sourceRow) return;
+            if (firstCellText(row) !== label) return;
+
+            rows.add(row);
+        });
+
+        const outer = scrollParent.parentElement;
+
+        if (outer) {
+            outer.querySelectorAll('tr').forEach(row => {
+                if (row === sourceRow) return;
+                if (firstCellText(row) !== label) return;
+
+                const rowTable = row.closest('table');
+                const sourceTable = sourceRow.closest('table');
+
+                if (
+                    rowTable &&
+                    sourceTable &&
+                    rowTable === sourceTable
+                ) {
+                    return;
+                }
+
+                rows.add(row);
+            });
+        }
+
+        return [...rows];
+    }
+
+    function syncExpandedRowHeight(sourceRow) {
+        if (!sourceRow || !sourceRow.isConnected) return;
+
+        const height = Math.ceil(
+            sourceRow.getBoundingClientRect().height
+        );
+
+        if (!height || height < 1) return;
+
+        const rows =
+            findMatchingRowsForHeight(sourceRow);
+
+        rows.forEach(row => {
+            row.style.height = `${height}px`;
+
+            row.querySelectorAll(
+                ':scope > th, :scope > td'
+            ).forEach(cell => {
+                cell.style.height = `${height}px`;
+            });
+        });
+    }
+
+    function syncAllExpandedRowHeights() {
+        expandedPNYPRows =
+            expandedPNYPRows.filter(
+                row => row && row.isConnected
+            );
+
+        expandedPNYPRows.forEach(
+            row => syncExpandedRowHeight(row)
+        );
+    }
+
+    function scheduleRowHeightSync() {
+        if (rowSyncFrame) return;
+
+        rowSyncFrame = requestAnimationFrame(() => {
+            rowSyncFrame = 0;
+            syncAllExpandedRowHeights();
+        });
+    }
+
+    function registerExpandedRow(row) {
+        if (!row) return;
+
+        if (!expandedPNYPRows.includes(row)) {
+            expandedPNYPRows.push(row);
+        }
+
+        requestAnimationFrame(() =>
+            syncExpandedRowHeight(row)
+        );
+    }
+
+    function installRowHeightSync() {
+        if (window.__rodeoPNYPHeightSyncInstalled) return;
+
+        window.__rodeoPNYPHeightSyncInstalled = true;
+
+        window.addEventListener(
+            'scroll',
+            scheduleRowHeightSync,
+            { passive: true }
+        );
+
+        window.addEventListener(
+            'resize',
+            scheduleRowHeightSync,
+            { passive: true }
+        );
+
+        document.addEventListener(
+            'scroll',
+            scheduleRowHeightSync,
+            { passive: true, capture: true }
+        );
+
+        const observer =
+            new MutationObserver(mutations => {
+                for (const m of mutations) {
+                    if (
+                        !m.addedNodes.length &&
+                        !m.removedNodes.length
+                    ) {
+                        continue;
+                    }
+
+                    for (const n of m.addedNodes) {
+                        if (n.nodeType !== 1) continue;
+                        if (
+                            n.tagName === 'TR' ||
+                            (typeof n.querySelector === 'function' && n.querySelector('tr'))
+                        ) {
+                            scheduleRowHeightSync();
+                            return;
+                        }
+                    }
+                }
+            });
+
+        observer.observe(
+            document.body,
+            {
+                childList: true,
+                subtree: true
+            }
+        );
+
+        window.__rodeoPNYPHeightObserver =
+            observer;
+    }
+
+    function decorateProcessPathTables() {
+        for (const entry of ppTables) {
+            const {
+                table,
+                pp
+            } = entry;
+
+            const row = findPNYPRow(table);
+            if (!row) continue;
+
+            const cpts = getCPTListFromTable(table);
+            const cells = Array.from(
+                row.querySelectorAll('th,td')
+            );
+
+            row.querySelectorAll(
+                `.${SCRIPT_ID}-value`
+            ).forEach(el => el.remove());
+
+            cpts.forEach(item => {
+                const cell = cells[item.index];
+                if (!cell) return;
+
+                const stats = getInScannerStats(pp, item.epoch);
+                const qty = stats.qty;
+
+                const badge = document.createElement('div');
+                badge.className = `${SCRIPT_ID}-value`;
+                badge.classList.add(
+                    qty > 0 ? 'has-data' : 'zero'
+                );
+                badge.innerHTML =
+                    `<span class="${SCRIPT_ID}-value-line">In Scanner: ${qty}</span>` +
+                    `<span class="${SCRIPT_ID}-value-line">Picker: ${stats.pickerCount}</span>`;
+                badge.title =
+                    `${pp} | ${item.text} | In Scanner ${qty} / Picker ${stats.pickerCount} / PNYP ${pnypMatrix[pp]?.[item.epoch] || 0}`;
+
+                badge.addEventListener('click', event => {
+                    event.stopPropagation();
+                    showDetail(pp, item.epoch);
+                });
+
+                cell.appendChild(badge);
+            });
+
+            registerExpandedRow(row);
+        }
+    }
+
+    function findTotalTable() {
+        const candidates = [];
+
+        document.querySelectorAll('table').forEach(table => {
+            if (
+                table.id === `${SCRIPT_ID}-right-table` ||
+                table.id === `${SCRIPT_ID}-detail`
+            ) {
+                return;
+            }
+
+            if (!findPNYPRow(table)) {
+                return;
+            }
+
+            const title = titleFromNearbyElement(table);
+
+            if (
+                clean(title).toLowerCase() === 'total'
+            ) {
+                candidates.push(table);
+                return;
+            }
+
+            const allRows = Array.from(
+                table.querySelectorAll('tr')
+            );
+
+            const text = clean(
+                allRows.map(r => r.innerText).join(' ')
+            );
+
+            const hasSummaryRows =
+                text.includes('Planned') &&
+                text.includes('PickingNotYetPicked') &&
+                text.includes('Shipping') &&
+                text.includes('ManifestPending');
+
+            const hasPPHeading =
+                /^PP[A-Za-z0-9]+$/.test(title);
+
+            if (
+                !hasPPHeading &&
+                hasSummaryRows
+            ) {
+                candidates.push(table);
+            }
+        });
+
+        return candidates[0] || null;
+    }
+
+    function getTotalInScannerByCPT() {
+        return memo('totalInScannerByCPT', () => {
+            const totals = {};
+
+            const allowed = new Set(TARGET_PPS);
+
+            for (const item of inScannerData) {
+                const pp = clean(item.processPath);
+                if (!allowed.has(pp)) continue;
+
+                const cpt = String(item.expectedShipmentDate);
+                const qty = number(item.pickQuantity);
+                const login = clean(item.pickerLogin);
+
+                if (!totals[cpt]) totals[cpt] = { qty: 0, pickers: new Set() };
+                totals[cpt].qty += qty;
+                if (login) totals[cpt].pickers.add(login);
+            }
+
+            return totals;
+        });
+    }
+
+    function getInScannerStats(processPath, cpt) {
+        if (!inScannerStatsIndex) {
+            inScannerStatsIndex = new Map();
+            for (const item of inScannerData) {
+                const pp = clean(item.processPath);
+                const key = `${pp}||${String(item.expectedShipmentDate)}`;
+                let entry = inScannerStatsIndex.get(key);
+                if (!entry) {
+                    entry = { qty: 0, pickers: new Set() };
+                    inScannerStatsIndex.set(key, entry);
+                }
+                entry.qty += number(item.pickQuantity);
+                const login = clean(item.pickerLogin);
+                if (login) entry.pickers.add(login);
+            }
+        }
+
+        const entry = inScannerStatsIndex.get(
+            `${clean(processPath)}||${String(cpt)}`
+        );
+        return entry
+            ? { qty: entry.qty, pickerCount: entry.pickers.size }
+            : { qty: 0, pickerCount: 0 };
+    }
+
+    function getScrollParents(element) {
+        const parents = [];
+        let node = element?.parentElement;
+
+        while (node) {
+            const style = window.getComputedStyle(node);
+            const canScrollY =
+                /(auto|scroll|overlay)/.test(style.overflowY) &&
+                node.scrollHeight > node.clientHeight;
+            const canScrollX =
+                /(auto|scroll|overlay)/.test(style.overflowX) &&
+                node.scrollWidth > node.clientWidth;
+
+            if (canScrollY || canScrollX) {
+                parents.push({
+                    node,
+                    top: node.scrollTop,
+                    left: node.scrollLeft
+                });
+            }
+
+            node = node.parentElement;
+        }
+
+        parents.push({
+            node: window,
+            top: window.scrollY,
+            left: window.scrollX
+        });
+
+        return parents;
+    }
+
+    function restoreScrollParents(parents) {
+        const restore = () => {
+            for (const item of parents) {
+                if (item.node === window) {
+                    window.scrollTo(item.left, item.top);
+                } else if (item.node) {
+                    item.node.scrollTop = item.top;
+                    item.node.scrollLeft = item.left;
+                }
+            }
+        };
+
+        requestAnimationFrame(restore);
+        setTimeout(restore, 0);
+        setTimeout(restore, 50);
+    }
+
+    function decorateTotalTable() {
+        const table = findTotalTable();
+        if (!table) {
+            console.warn(
+                `[${SCRIPT_ID}] Total tablosu bulunamadı`
+            );
+            return;
+        }
+
+        const row = findPNYPRow(table);
+        if (!row) return;
+
+        const savedScroll =
+            getScrollParents(table);
+
+        row.querySelectorAll(
+            `.${SCRIPT_ID}-total-value`
+        ).forEach(el => el.remove());
+
+        const totals = getTotalInScannerByCPT();
+        const cpts = getCPTListFromTable(table);
+        const cells = Array.from(
+            row.querySelectorAll('th,td')
+        );
+
+        for (const item of cpts) {
+            const cell = cells[item.index];
+            if (!cell) continue;
+
+            const stats = totals[String(item.epoch)] || { qty: 0, pickers: new Set() };
+            const qty = stats.qty;
+            const pickerCount = stats.pickers.size;
+
+            const badge = document.createElement('div');
+            badge.className = `${SCRIPT_ID}-total-value ${qty > 0 ? 'has-data' : 'zero'}`;
+            badge.innerHTML =
+                `<span class="${SCRIPT_ID}-value-line">In Scanner: ${qty}</span>` +
+                `<span class="${SCRIPT_ID}-value-line">Picker: ${pickerCount}</span>`;
+            badge.title =
+                `Toplam In Scanner | ${item.text} | ${qty} / Picker ${pickerCount}`;
+
+            badge.style.cursor = 'pointer';
+            badge.addEventListener(
+                'click',
+                event => {
+                    event.stopPropagation();
+                    showTotalDetail(item.epoch);
+                }
+            );
+
+            cell.appendChild(badge);
+        }
+
+        registerExpandedRow(row);
+
+        restoreScrollParents(savedScroll);
+    }
+
+    function getQuantitySummaryForCPT(cpt) {
+        const byProcessPath = {};
+        let total = 0;
+        const totalPickers = new Set();
+
+        for (const item of inScannerData) {
+            if (String(item.expectedShipmentDate) !== String(cpt)) {
+                continue;
+            }
+
+            const pp = clean(item.processPath) || 'Unknown';
+            const qty = number(item.pickQuantity);
+            const login = clean(item.pickerLogin);
+
+            if (!byProcessPath[pp]) {
+                byProcessPath[pp] = { qty: 0, pickers: new Set() };
+            }
+
+            byProcessPath[pp].qty += qty;
+            if (login) byProcessPath[pp].pickers.add(login);
+            if (login) totalPickers.add(login);
+            total += qty;
+        }
+
+        return { byProcessPath, total, totalPickers: totalPickers.size };
+    }
+
+    function renderDetailQuantitySummary(cpt) {
+        const { byProcessPath, total, totalPickers } =
+            getQuantitySummaryForCPT(cpt);
+
+        const parts = Object.keys(byProcessPath)
+            .sort((a, b) => a.localeCompare(b))
+            .map(
+                pp =>
+                    `<span class="${SCRIPT_ID}-summary-item">` +
+                    `${esc(pp)}: <b>${byProcessPath[pp].qty}</b> / Picker: <b>${byProcessPath[pp].pickers.size}</b>` +
+                    `</span>`
+            );
+
+        parts.push(
+            `<span class="${SCRIPT_ID}-summary-total">Total: <b>${total}</b> / Picker: <b>${totalPickers}</b></span>`
+        );
+
+        return parts.join('');
+    }
+
+    function showDetail(
+        processPath,
+        cpt
+    ) {
+        const old =
+            document.getElementById(
+                `${SCRIPT_ID}-detail`
+            );
+
+        if (old) {
+            old.remove();
+        }
+
+        const rows =
+            inScannerData.filter(
+                item =>
+                    clean(
+                        item.processPath
+                    ) === processPath &&
+                    String(
+                        item.expectedShipmentDate
+                    ) === String(cpt)
+            );
+
+        const wrapper =
+            document.createElement(
+                'div'
+            );
+
+        wrapper.id =
+            `${SCRIPT_ID}-detail`;
+
+        wrapper.innerHTML = `
+            <div id="${SCRIPT_ID}-detail-head">
+                <b>${esc(processPath)}</b>
+                <span>${formatCPT(cpt)}</span>
+                <span>In Scanner: ${rows.reduce(
+                    (s, x) =>
+                        s + number(x.pickQuantity),
+                    0
+                )} / Picker: ${new Set(
+                    rows
+                        .map(x => clean(x.pickerLogin))
+                        .filter(Boolean)
+                ).size}</span>
+                <button>×</button>
+            </div>
+            <div class="${SCRIPT_ID}-detail-summary">
+                ${renderDetailQuantitySummary(cpt)}
+            </div>
+
+            <table>
+                <thead>
+                    <tr>
+                        <th>ProcessPath</th>
+                        <th>CPT</th>
+                        <th>Login</th>
+                        <th>Qty</th>
+                        <th>Batch</th>
+                        <th>Location</th>
+                    </tr>
+                </thead>
+
+                <tbody></tbody>
+            </table>
+        `;
+
+        wrapper
+            .querySelector('button')
+            .addEventListener(
+                'click',
+                () => wrapper.remove()
+            );
+
+        const tbody =
+            wrapper.querySelector(
+                'tbody'
+            );
+
+        rows.forEach(item => {
+            const tr =
+                document.createElement(
+                    'tr'
+                );
+
+            tr.innerHTML = `
+                <td>${esc(item.processPath)}</td>
+                <td>${formatCPT(item.expectedShipmentDate)}</td>
+                <td>${esc(item.pickerLogin)}</td>
+                <td>${number(item.pickQuantity)}</td>
+                <td>${esc(item.batchId)}</td>
+                <td>${esc(item.scannableId)}</td>
+            `;
+
+            tbody.appendChild(tr);
+        });
+
+        document.body.appendChild(
+            wrapper
+        );
+        makeTableSortable(wrapper.querySelector('table'));
+    }
+
+    function showTotalDetail(cpt) {
+        const old =
+            document.getElementById(
+                `${SCRIPT_ID}-detail`
+            );
+
+        if (old) {
+            old.remove();
+        }
+
+        const rows =
+            inScannerData.filter(
+                item =>
+                    String(
+                        item.expectedShipmentDate
+                    ) === String(cpt)
+            );
+
+        const totalQty = rows.reduce(
+            (sum, item) =>
+                sum + number(item.pickQuantity),
+            0
+        );
+
+        const wrapper =
+            document.createElement('div');
+
+        wrapper.id = `${SCRIPT_ID}-detail`;
+
+        wrapper.innerHTML = `
+            <div id="${SCRIPT_ID}-detail-head">
+                <b>Total</b>
+                <span>${formatCPT(cpt)}</span>
+                <span>In Scanner: ${totalQty} / Picker: ${new Set(
+                    rows
+                        .map(x => clean(x.pickerLogin))
+                        .filter(Boolean)
+                ).size}</span>
+                <button>×</button>
+            </div>
+            <div class="${SCRIPT_ID}-detail-summary">
+                ${renderDetailQuantitySummary(cpt)}
+            </div>
+
+            <table>
+                <thead>
+                    <tr>
+                        <th>ProcessPath</th>
+                        <th>CPT</th>
+                        <th>Login</th>
+                        <th>Qty</th>
+                        <th>Batch</th>
+                        <th>Location</th>
+                    </tr>
+                </thead>
+
+                <tbody></tbody>
+            </table>
+        `;
+
+        wrapper
+            .querySelector('button')
+            .addEventListener(
+                'click',
+                () => wrapper.remove()
+            );
+
+        const tbody =
+            wrapper.querySelector('tbody');
+
+        rows.forEach(item => {
+            const tr =
+                document.createElement('tr');
+
+            tr.innerHTML = `
+                <td>${esc(item.processPath)}</td>
+                <td>${formatCPT(item.expectedShipmentDate)}</td>
+                <td>${esc(item.pickerLogin)}</td>
+                <td>${number(item.pickQuantity)}</td>
+                <td>${esc(item.batchId)}</td>
+                <td>${esc(item.scannableId)}</td>
+            `;
+
+            tbody.appendChild(tr);
+        });
+
+        document.body.appendChild(wrapper);
+        makeTableSortable(wrapper.querySelector('table'));
+    }
+
+    function formatCPT(
+        epochSeconds
+    ) {
+        const d =
+            new Date(
+                number(
+                    epochSeconds
+                ) * 1000
+            );
+
+        const pad =
+            n =>
+                String(n)
+                    .padStart(2, '0');
+
+        return (
+            `${d.getFullYear()}-` +
+            `${pad(d.getMonth() + 1)}-` +
+            `${pad(d.getDate())} ` +
+            `${pad(d.getHours())}:` +
+            `${pad(d.getMinutes())}`
+        );
+    }
+
+    // ==============================================================
+    // Batch Sayısı tablosu: Rate tablosunun sağında, üst kenara hizalı.
+    // Kutu body'ye mutlak konumla yerleşir; Rate tablosunu içeriğinden bulur.
+    // Picker scripti aynı sütunun altına (Rate'in alt kenarına hizalı) kendi kutusunu koyar.
+    // İki script birbirinden bağımsızdır: biri çalışmasa da diğeri olduğu yerde sabit kalır.
+    // ==============================================================
+    const BATCH_GAP = 8;            // Rate tablosu ile arasındaki yatay boşluk (px)
+    const BATCH_INFLOW_MS = 4000;    // Rate tablosu bu sürede bulunamazsa sayfa akışına yerleşir
+    let rateEl = null;
+    let rateTry = 0;
+    let batchPlaced = false;
+    const batchBorn = Date.now();
+
+    function findRateTable() {
+        if (rateEl && rateEl.isConnected) return rateEl;
+        rateEl = null;
+        if (Date.now() - rateTry < 300) return null;
+        rateTry = Date.now();
+        for (const t of document.querySelectorAll('table')) {
+            if (t.id === `${SCRIPT_ID}-page-batch-info-table`) continue;
+            if (t.querySelector('table')) continue;   // yalnızca en içteki tablo
+            const s = t.textContent || '';
+            if (s.includes('Pick Rate') && s.includes('Pickers') && s.includes('Process Path')) {
+                rateEl = t;
+                return t;
+            }
+        }
+        return null;
+    }
+
+    // ---- Ortak üst panel (Picker scripti de aynı kodu kullanır) ----
+    // Rate tablosu yokken Batch ve Picker tabloları, sayfadaki asıl "Process Path based Work Pool by ExSD"
+    // başlığının (üstteki gezinme satırındaki değil) hemen önüne açılan bu panele yan yana girer.
+    const TOP_PANEL_ID = 'rodeo-top-panels';
+
+    function findPageHeading() {
+        const re = /^Process Path based Work Pool/i;
+        let best = null, bestTop = -Infinity;
+        const els = document.querySelectorAll('h1,h2,h3,h4,h5,h6,div,p,span,b,strong,font,td,th');
+        for (const el of els) {
+            if (el.closest(`#${TOP_PANEL_ID}, a, nav, ol, ul, [class*="breadcrumb" i], [class*="crumb" i]`)) continue;
+            const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+            if (t.length > 80 || !re.test(t)) continue;
+            if ([...el.children].some(c => re.test((c.textContent || '').trim()))) continue; // en içteki eleman
+            const r = el.getBoundingClientRect();
+            if (!r.height) continue;
+            const top = r.top + window.scrollY;
+            if (top > bestTop) { bestTop = top; best = el; }   // en alttaki eşleşme = asıl başlık
+        }
+        if (!best) return null;
+        let node = best;
+        while (node.parentElement && node.parentElement !== document.body &&
+               getComputedStyle(node).display.startsWith('inline')) {
+            node = node.parentElement;
+        }
+        return node;
+    }
+
+    function getTopPanel() {
+        let p = document.getElementById(TOP_PANEL_ID);
+        if (p && p.isConnected) return p;
+        const h = findPageHeading();
+        if (!h) return null;
+        p = document.createElement('div');
+        p.id = TOP_PANEL_ID;
+        p.style.cssText = 'display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px;margin:4px 0 8px 0;clear:both;';
+        if (h.tagName === 'TD' || h.tagName === 'TH') h.insertBefore(p, h.firstChild);
+        else h.parentNode.insertBefore(p, h);
+        return p;
+    }
+
+    function placeInFlow(wrap) {
+        const panel = getTopPanel();
+        if (!panel) return false;
+        wrap.classList.add('inflow');
+        wrap.style.left = '';
+        wrap.style.top = '';
+        wrap.style.visibility = '';
+        if (wrap.parentNode !== panel) panel.appendChild(wrap);
+        batchPlaced = true;
+        return true;
+    }
+
+    function positionBatchBox() {
+        const wrap = document.getElementById(`${SCRIPT_ID}-page-batch-info-wrap`);
+        if (!wrap) return;
+
+        const set = (l, t) => {
+            // Akış modundaysa (Rate tablosu sonradan geldiyse) tekrar body'ye, mutlak konuma al
+            if (wrap.classList.contains('inflow')) {
+                wrap.classList.remove('inflow');
+                document.body.appendChild(wrap);
+            }
+            const ls = l + 'px', ts = t + 'px';
+            if (wrap.style.left !== ls) wrap.style.left = ls;
+            if (wrap.style.top !== ts) wrap.style.top = ts;
+            if (wrap.style.visibility !== 'visible') wrap.style.visibility = 'visible';
+            batchPlaced = true;
+        };
+
+        const rt = findRateTable();
+        if (rt) {
+            const r = rt.getBoundingClientRect();
+            if (r.width && r.height) {
+                set(
+                    Math.round(r.right + window.scrollX + BATCH_GAP),
+                    Math.round(r.top + window.scrollY)
+                );
+                return;
+            }
+        }
+
+        // Rate tablosu yoksa: akış modundaysa olduğu yerde kalır; daha önce Rate'in yanına
+        // yerleştiyse orada kalır; hiç yerleşmediyse kısa süre sonra sayfa akışına girer
+        // (eskiden 520,60 sabit konumuna gidip Total tablosunun üstüne biniyordu).
+        if (wrap.classList.contains('inflow') && wrap.isConnected) return;
+        if (wrap.style.visibility !== 'visible' && Date.now() - batchBorn > BATCH_INFLOW_MS) {
+            placeInFlow(wrap);
+        }
+    }
+
+    // Sütun genişlikleri colgroup'ta sabit, başlık metni hiç değişmez; veri sadece hücre metnini günceller.
+    const BATCH_COL_WIDTHS = [150, 60, 60, 60];
+
+    function renderBatchInfoSummary() {
+        let wrap = document.getElementById(`${SCRIPT_ID}-page-batch-info-wrap`);
+        if (!wrap) {
+            wrap = document.createElement('div');
+            wrap.id = `${SCRIPT_ID}-page-batch-info-wrap`;
+            document.body.appendChild(wrap);
+        }
+
+        const active = batchInfoData.Active;
+        const ready = batchInfoData.Ready;
+
+        const rows = BATCH_INFO_PROCESS_PATHS.map(pp => {
+            const a = number(active[pp] || 0);
+            const r = number(ready[pp] || 0);
+            return { pp, a, r, t: a + r };
+        });
+
+        const totalA = rows.reduce((s, x) => s + x.a, 0);
+        const totalR = rows.reduce((s, x) => s + x.r, 0);
+        const totalT = totalA + totalR;
+
+        const html = `
+            <table id="${SCRIPT_ID}-page-batch-info-table" class="${batchInfoLoaded ? '' : 'loading'}"
+                   title="${batchInfoLoaded ? '' : 'Veri yükleniyor...'}">
+                <colgroup>
+                    ${BATCH_COL_WIDTHS.map(w => `<col style="width:${w}px">`).join('')}
+                </colgroup>
+                <thead>
+                    <tr>
+                        <th>Batch Sayısı</th>
+                        <th>Active</th>
+                        <th>Ready</th>
+                        <th>Total</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    ${rows.map(r => `
+                        <tr>
+                            <td>${esc(r.pp)}</td>
+                            <td>${r.a}</td>
+                            <td>${r.r}</td>
+                            <td class="${SCRIPT_ID}-page-batch-info-total">${r.t}</td>
+                        </tr>
+                    `).join('')}
+                    <tr class="${SCRIPT_ID}-page-batch-info-grand-total">
+                        <td>Total</td>
+                        <td>${totalA}</td>
+                        <td>${totalR}</td>
+                        <td>${totalT}</td>
+                    </tr>
+                </tbody>
+            </table>
+        `;
+
+        // Aynı içerikse DOM'a dokunma (gereksiz yeniden çizim olmasın)
+        if (wrap.dataset.html !== html) {
+            wrap.dataset.html = html;
+            wrap.innerHTML = html;
+        }
+
+        positionBatchBox();
+    }
+
+    function comparableValue(value) {
+        const text = clean(value);
+        if (!text) return '';
+
+        const num = Number(text.replace(/,/g, ''));
+        if (Number.isFinite(num) && /^[-+]?\d+(?:\.\d+)?$/.test(text)) {
+            return { type: 'number', value: num };
+        }
+
+        const date = Date.parse(text);
+        if (!Number.isNaN(date) && /\d{4}[-/]\d{1,2}[-/]\d{1,2}/.test(text)) {
+            return { type: 'date', value: date };
+        }
+
+        return { type: 'text', value: text.toLowerCase() };
+    }
+
+    function sortTableByColumn(table, columnIndex, direction) {
+        const tbody = table?.tBodies?.[0];
+        if (!tbody) return;
+
+        const rows = Array.from(tbody.rows);
+        rows.sort((a, b) => {
+            const ac = a.cells[columnIndex];
+            const bc = b.cells[columnIndex];
+            const av = comparableValue(ac?.dataset?.sort ?? ac?.innerText ?? '');
+            const bv = comparableValue(bc?.dataset?.sort ?? bc?.innerText ?? '');
+
+            if (av.type === 'number' && bv.type === 'number') {
+                return (av.value - bv.value) * direction;
+            }
+            if (av.type === 'date' && bv.type === 'date') {
+                return (av.value - bv.value) * direction;
+            }
+
+            const as = String(av.value ?? '');
+            const bs = String(bv.value ?? '');
+            return as.localeCompare(bs, undefined, { numeric: true, sensitivity: 'base' }) * direction;
+        });
+
+        const frag = document.createDocumentFragment();
+        rows.forEach(row => frag.appendChild(row));
+        tbody.appendChild(frag);
+    }
+
+    function makeTableSortable(table, options = {}) {
+        if (!table || table.dataset.rodeoSortable === '1') return;
+
+        const headerRow = table.tHead?.rows?.[0] || table.querySelector('thead tr');
+        if (!headerRow) return;
+
+        table.dataset.rodeoSortable = '1';
+        Array.from(headerRow.cells).forEach((th, index) => {
+            th.classList.add(`${SCRIPT_ID}-native-sortable`);
+            th.style.cursor = 'pointer';
+            th.title = 'Sıralamak için tıklayın';
+            th.addEventListener('click', event => {
+                if (options.ignore?.includes(index)) return;
+                event.preventDefault();
+                event.stopPropagation();
+
+                const currentIndex = Number(table.dataset.sortColumn);
+                const currentDirection = Number(table.dataset.sortDirection || '1');
+                const direction = currentIndex === index ? -currentDirection : 1;
+
+                table.dataset.sortColumn = String(index);
+                table.dataset.sortDirection = String(direction);
+
+                Array.from(headerRow.cells).forEach((cell, i) => {
+                    cell.dataset.sortDirection = i === index ? (direction === 1 ? 'asc' : 'desc') : '';
+                });
+
+                sortTableByColumn(table, index, direction);
+            });
+        });
+    }
+
+
+    function refreshDecorations() {
+        if (!tablesReady || !inScannerData.length) return;
+        decorateProcessPathTables();
+        decorateTotalTable();
+    }
+
+    // Gizli iframe: yalnızca Transfer scriptinin açtığı Trans sayfasında rozetler eklenir (Batch kutusu yok);
+    // FRACS'ın fracs=ALL iframe'inde hiç çalışmaz.
+    const IN_FRAME = window.top !== window.self;
+    const IS_TRANS_PAGE =
+        (new URLSearchParams(location.search).get('shipmentTypes') || '').toUpperCase() === 'TRANSSHIPMENTS';
+
+    function start() {
+        if (IN_FRAME && !IS_TRANS_PAGE) return;
+
+        if (!parseRodeoUrl()) {
+            diagnostic('FC / region bulunamadı', true);
+            return;
+        }
+
+        installRowHeightSync();
+
+        if (!IN_FRAME) {
+            // Batch Sayısı tablosu veri beklemeden hemen görünsün (sabit boyutlu iskelet);
+            // Rate tablosu sonradan çizilir ya da kayarsa konum güncellenir
+            renderBatchInfoSummary();
+            setInterval(() => { if (!document.hidden) positionBatchBox(); }, 1000);   // v27.5: 250 ms → 1 sn
+        }
+
+        Bus.sub('inscanner', data => {
+            inScannerData = Array.isArray(data) ? data : [];
+            invalidateCaches();
+            refreshDecorations();
+        });
+
+        Bus.sub('batchinfo', v => {
+            if (v && v.data) {
+                batchInfoData = v.data;
+                batchInfoLoaded = !!v.loaded;
+                renderBatchInfoSummary();
+            }
+        });
+
+        let tries = 0;
+        const timer = setInterval(() => {
+            tries++;
+            ppTables = findProcessPathTables();
+
+            if (!ppTables.length) {
+                if (tries > 120) {
+                    clearInterval(timer);
+                    diagnostic('PP tabloları bulunamadı', true);
+                }
+                return;
+            }
+
+            clearInterval(timer);
+            try {
+                buildPNYPData();
+                tablesReady = true;
+                if (!IN_FRAME) renderBatchInfoSummary();
+                refreshDecorations();
+                diagnostic(`${ppTables.length} PP tablosu bulundu`);
+            } catch (error) {
+                console.error(`[${SCRIPT_ID}]`, error);
+                diagnostic(`HATA: ${error.message}`, true);
+            }
+        }, 500);
+    }
+
+    start();
+
+})();
