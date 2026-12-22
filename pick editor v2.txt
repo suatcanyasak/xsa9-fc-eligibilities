@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC Eligibility - Picker Atama Editörü
 // @namespace    local.fceligibility.editor
-// @version      7.46
+// @version      7.48
 // @description  Pick Editor sayfası + Rodeo mevcut iş kat kırılımı + workforce kat atama kırılımı + "Atamayı dağıt" + karşılaştırmalı (mevcut / değişiklik sonrası) matris + Picking Console üzerinden picker'lara mesaj gönderme (CUSTOMER / FRACS / TRANSFER / OTHER path'leri ve cluster'lar işaretlenebilir)
 // @match        https://fc-eligibility-website.eu.aftx.amazonoperations.app/*
 // @match        https://rodeo.eu.aftx.amazonoperations.app/*/ExSD*
@@ -318,6 +318,27 @@
   function siblingUrl(name, from) {
     const L = learnedFor(from); if (!L) return null;
     return L.url.replace(/[^\/?]+(\?.*)?$/, name);
+  }
+  // v7.47: kayıt adresi bilgisayara göre öğrenilmemiş olabilir: aday adresler sırayla denenir; sadece 404 / 405 (adres yok) gelirse
+  //        sıradakine geçilir (istek işlenmemiş demektir, çift kayıt olmaz). Çalışan adres öğrenilir ve sonraki kayıtlarda önce o kullanılır.
+  function postUrls(name) {
+    const L = learnedFor(name), out = [];
+    const add = u => { if (u && !out.includes(u)) out.push(u); };
+    add(base() + name);   // v7.48: doğrulanmış adres: /gateways/{FC}/Eligibility/{name} (her bilgisayarda önce bu)
+    if (L && L.method === 'POST') add(L.url);
+    add(siblingUrl(name, name === 'UpdateClusterEligibilitiesToPickers' ? 'GetClusterEligibilityToPickersMapping' : 'getAllEligibilitiesToEmployeeIdsMap'));
+    add(siblingUrl(name, 'getAllEligibilitiesToEmployeeIdsMap'));
+    return out;
+  }
+  async function postTry(name, body) {
+    const urls = postUrls(name); let r = null, url = '';
+    for (const u of urls) {
+      url = u;
+      r = await req('POST', u, body);
+      if (r.ok) { learned[name] = { url: u, method: 'POST', body: JSON.stringify(body), wh: wh() }; persist(name); break; }
+      if (r.status !== 404 && r.status !== 405) break;
+    }
+    return { r, url, tried: urls.slice(0, urls.indexOf(url) + 1) };
   }
   function postUrl(name) {
     const L = learnedFor(name);
@@ -839,13 +860,13 @@
       const kE = keysFor('UpdateEligibilitiesToPickers', KEYS_ELIG), kC = keysFor('UpdateClusterEligibilitiesToPickers', KEYS_CLUS);
       for (const g of Object.values(gE)) {
         const body = { [kE.add]: g.add, [kE.rem]: g.rem, [kE.emp]: g.ids };
-        const r = await req('POST', postUrl('UpdateEligibilitiesToPickers'), body);
-        if (!r.ok) throw new Error(`Picker eligibility kaydı başarısız (HTTP ${r.status}): ${r.text.slice(0, 200)} | gönderilen: ${JSON.stringify(body)} | URL: ${postUrl('UpdateEligibilitiesToPickers')}`);
+        const { r, tried } = await postTry('UpdateEligibilitiesToPickers', body);
+        if (!r.ok) throw new Error(`Picker eligibility kaydı başarısız (HTTP ${r.status}): ${r.text.slice(0, 200)} | gönderilen: ${JSON.stringify(body)} | denenen URL: ${tried.join(' , ')}`);
       }
       for (const g of Object.values(gC)) {
         const body = { [kC.add]: g.add, [kC.rem]: g.rem, [kC.emp]: g.ids };
-        const r = await req('POST', postUrl('UpdateClusterEligibilitiesToPickers'), body);
-        if (!r.ok) throw new Error(`Cluster eligibility kaydı başarısız (HTTP ${r.status}): ${r.text.slice(0, 200)} | gönderilen: ${JSON.stringify(body)} | URL: ${postUrl('UpdateClusterEligibilitiesToPickers')}`);
+        const { r, tried } = await postTry('UpdateClusterEligibilitiesToPickers', body);
+        if (!r.ok) throw new Error(`Cluster eligibility kaydı başarısız (HTTP ${r.status}): ${r.text.slice(0, 200)} | gönderilen: ${JSON.stringify(body)} | denenen URL: ${tried.join(' , ')}`);
       }
       const b = base(); let bad = 0;
       await Promise.all(changed.map(async id => {
