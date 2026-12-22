@@ -1,0 +1,262 @@
+// ==UserScript==
+// @name         Rodeo - Scannable ID & Pick Batch ID Barcode
+// @namespace    rodeo-scannable-barcode
+// @version      1.1
+// @description  Rodeo ItemList ve Search sayfalarında satıra tıklayınca altında Scannable ID ve Pick Batch ID barkodlarını gösterir.
+// @match        https://rodeo.eu.aftx.amazonoperations.app/*/ItemList*
+// @match        https://rodeo.eu.aftx.amazonoperations.app/*/Search*
+// @match        https://*.amazonoperations.app/*/ItemList*
+// @match        https://*.amazonoperations.app/*/Search*
+// @grant        none
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    /* ---------------- Code 128 (Set B) ---------------- */
+    const PATTERNS = [
+        '212222','222122','222221','121223','121322','131222','122213','122312','132212','221213',
+        '221312','231212','112232','122132','122231','113222','123122','123221','223211','221132',
+        '221231','213212','223112','312131','311222','321122','321221','312212','322112','322211',
+        '212123','212321','232121','111323','131123','131321','112313','132113','132311','211313',
+        '231113','231311','112133','112331','132131','113123','113321','133121','313121','211331',
+        '231131','213113','213311','213131','311123','311321','331121','312113','312311','332111',
+        '314111','221411','431111','111224','111422','121124','121421','141122','141221','112214',
+        '112412','122114','122411','142112','142211','241211','221114','413111','241112','134111',
+        '111242','121142','121241','114212','124112','124211','411212','421112','421211','212141',
+        '214121','412121','111143','111341','131141','114113','114311','411113','411311','113141',
+        '114131','311141','411131','211412','211214','211232','2331112'
+    ];
+    const START_B = 104, STOP = 106;
+
+    function encodeCode128B(text) {
+        const codes = [START_B];
+        let sum = START_B;
+        for (let i = 0; i < text.length; i++) {
+            const c = text.charCodeAt(i);
+            if (c < 32 || c > 126) throw new Error('Desteklenmeyen karakter: ' + text[i]);
+            const v = c - 32;
+            codes.push(v);
+            sum += v * (i + 1);
+        }
+        codes.push(sum % 103, STOP);
+        return codes.map(c => PATTERNS[c]).join('');
+    }
+
+    function escapeHTML(s) {
+        return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function barcodeSVG(text, moduleWidth = 2, height = 70) {
+        const widths = encodeCode128B(text);
+        const quiet = 10 * moduleWidth;
+        let x = quiet, rects = '';
+        for (let i = 0; i < widths.length; i++) {
+            const w = +widths[i] * moduleWidth;
+            if (i % 2 === 0) rects += `<rect x="${x}" y="0" width="${w}" height="${height}"/>`;
+            x += w;
+        }
+        const total = x + quiet;
+        const fontSize = 16;
+        return `<svg xmlns="http://www.w3.org/2000/svg" width="${total}" height="${height + fontSize + 8}" ` +
+               `viewBox="0 0 ${total} ${height + fontSize + 8}" style="background:#fff">` +
+               `<g fill="#000">${rects}</g>` +
+               `<text x="${total / 2}" y="${height + fontSize + 2}" text-anchor="middle" ` +
+               `font-family="Arial, sans-serif" font-size="${fontSize}" fill="#000">${escapeHTML(text)}</text></svg>`;
+    }
+
+    /* ---------------- Barkodu gösterilecek sütunlar ---------------- */
+    // key: başlığın normalize edilmiş hali, label: kutunun üstündeki yazı
+    const COLUMNS = [
+        { key: 'scannable id',  label: 'Scannable ID' },
+        { key: 'pick batch id', label: 'Pick Batch ID' },
+    ];
+
+    /* ---------------- Tablo işlemleri ---------------- */
+    const DETAIL_CLASS = 'tm-scan-barcode-row';
+    const BOX_GAP = 24; // iki barkod üst üste binerse aradaki minimum boşluk (px)
+
+    const style = document.createElement('style');
+    style.textContent = `
+        tr.tm-scan-clickable { cursor: pointer; }
+        tr.tm-scan-clickable:hover > td { background-color: #fff8dc !important; }
+        tr.tm-scan-open > td { background-color: #ffeeba !important; }
+        tr.${DETAIL_CLASS} > td {
+            background:#fff !important; padding:10px 0 !important; text-align:left !important;
+            border:1px solid #c9a227 !important; }
+        tr.${DETAIL_CLASS} > td.tm-scan-spacer { border:0 !important; background:transparent !important;
+            padding:0 !important; }
+        .tm-scan-wrap { white-space:nowrap; }
+        .tm-scan-box { display:inline-flex; flex-direction:column; align-items:center; gap:4px;
+            vertical-align:top; white-space:normal; }
+        .tm-scan-box svg { display:block; }
+        .tm-scan-label { font: bold 11px Arial, sans-serif; color:#555; }
+        .tm-scan-empty { font: 12px Arial, sans-serif; color:#a00; padding:8px 12px; }
+    `;
+    document.head.appendChild(style);
+
+    const norm = s => (s || '').replace(/[^A-Za-z ]/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+
+    // colspan'leri hesaba katarak satırdaki hücreleri mantıksal sütun dizisine çevirir
+    function logicalCells(row) {
+        const out = [];
+        for (const cell of row.cells) {
+            const span = cell.colSpan || 1;
+            for (let i = 0; i < span; i++) out.push(cell);
+        }
+        return out;
+    }
+
+    // Başlık satırında Scannable ID ve/veya Pick Batch ID sütunlarını bulur
+    function findColumns(table) {
+        for (const row of table.rows) {
+            const cells = logicalCells(row);
+            const found = [];
+            for (const col of COLUMNS) {
+                const i = cells.findIndex(c =>
+                    c.tagName === 'TH' && norm(c.textContent) === col.key);
+                if (i !== -1) found.push({ ...col, index: i });
+            }
+            if (found.length) {
+                found.sort((a, b) => a.index - b.index);
+                return { headerRow: row, columns: found, colCount: cells.length };
+            }
+        }
+        return null;
+    }
+
+    function boxHTML(label, value) {
+        if (!value) {
+            return `<div class="tm-scan-box"><span class="tm-scan-label">${label}</span>` +
+                   `<span class="tm-scan-empty">Bu satırda ${label} yok.</span></div>`;
+        }
+        try {
+            return `<div class="tm-scan-box"><span class="tm-scan-label">${label}</span>${barcodeSVG(value)}</div>`;
+        } catch (e) {
+            return `<div class="tm-scan-box"><span class="tm-scan-label">${label}</span>` +
+                   `<span class="tm-scan-empty">Barkod oluşturulamadı: ${escapeHTML(e.message)}</span></div>`;
+        }
+    }
+
+    function toggleRow(table, row, info) {
+        const next = row.nextElementSibling;
+        if (next && next.classList.contains(DETAIL_CLASS)) {
+            next.remove();
+            row.classList.remove('tm-scan-open');
+            return;
+        }
+        const rowCells = logicalCells(row);
+        const items = info.columns.map(col => {
+            const cell = rowCells[col.index];
+            return { label: col.label, cell, value: cell ? cell.textContent.trim() : '' };
+        });
+
+        const detail = document.createElement('tr');
+        detail.className = DETAIL_CLASS;
+        const td = document.createElement('td');
+        // Satırın tamamını kaplasın: tablodaki en geniş satırın sütun sayısını kullan
+        let cols = info.colCount;
+        for (const r of table.rows) {
+            if (!r.classList.contains(DETAIL_CLASS)) cols = Math.max(cols, logicalCells(r).length);
+        }
+        // Soldaki kalem sütunu(ları) çerçevenin dışında kalsın:
+        // başlık satırındaki ilk dolu başlığın (Shipment ID) sol kenarından önce biten hücreleri say
+        let lead = 0;
+        const firstHeader = [...info.headerRow.cells].find(c => c.textContent.trim());
+        if (firstHeader) {
+            const edge = firstHeader.getBoundingClientRect().left + 2;
+            for (const c of row.cells) {
+                if (c.getBoundingClientRect().right <= edge) lead += c.colSpan || 1;
+                else break;
+            }
+        }
+        if (lead > 0 && lead < cols) {
+            const spacer = document.createElement('td');
+            spacer.className = 'tm-scan-spacer';
+            spacer.colSpan = lead;
+            detail.appendChild(spacer);
+        }
+        td.colSpan = cols - (lead < cols ? lead : 0);
+
+        if (items.every(it => !it.value)) {
+            td.textContent = 'Bu satırda ' + items.map(it => it.label).join(' / ') + ' yok.';
+        } else {
+            const wrap = document.createElement('div');
+            wrap.className = 'tm-scan-wrap';
+            // Kutular arasında boşluk karakteri olmasın (hizalamayı bozmasın diye join(''))
+            wrap.innerHTML = items.map(it => boxHTML(it.label, it.value)).join('');
+            [...wrap.children].forEach((box, i) => { box._tmCell = items[i].cell; });
+            td.appendChild(wrap);
+        }
+        detail.appendChild(td);
+        row.after(detail);
+        row.classList.add('tm-scan-open');
+        alignBoxes(detail);
+    }
+
+    // Her barkod kutusunu kendi sütununun (Scannable ID / Pick Batch ID) hücresinin ortasına hizala.
+    // Kutular üst üste binecekse sağdakini kaydırır.
+    function alignBoxes(detail) {
+        const td = detail.lastElementChild;
+        if (!td) return;
+        const boxes = [...td.querySelectorAll('.tm-scan-box')];
+        if (!boxes.length) return;
+        boxes.forEach(b => { b.style.marginLeft = '0px'; });
+        const t = td.getBoundingClientRect();
+        let cursor = 0; // td içeriğinin solundan itibaren dolu alanın sonu
+        for (const box of boxes) {
+            const w = box.offsetWidth;
+            let desired = cursor;
+            if (box._tmCell && box._tmCell.isConnected) {
+                const c = box._tmCell.getBoundingClientRect();
+                const center = c.left + c.width / 2 - t.left - td.clientLeft;
+                desired = Math.max(cursor, center - w / 2);
+            }
+            box.style.marginLeft = (desired - cursor) + 'px';
+            cursor = desired + w + BOX_GAP;
+        }
+    }
+
+    window.addEventListener('resize', () => {
+        document.querySelectorAll('tr.' + DETAIL_CLASS).forEach(alignBoxes);
+    });
+
+    function setupTable(table) {
+        if (table.dataset.tmScanReady) return;
+        const info = findColumns(table);
+        if (!info) return;
+        table.dataset.tmScanReady = '1';
+        const minIndex = Math.min(...info.columns.map(c => c.index));
+
+        const markRows = () => {
+            for (const row of table.rows) {
+                if (row === info.headerRow || row.classList.contains(DETAIL_CLASS)) continue;
+                if (row.querySelector('th')) continue;
+                if (logicalCells(row).length < minIndex + 1) continue;
+                row.classList.add('tm-scan-clickable');
+            }
+        };
+        markRows();
+
+        table.addEventListener('click', (e) => {
+            if (e.target.closest('a, button, input, select, textarea, label')) return;
+            if (window.getSelection && window.getSelection().toString()) return; // metin seçiliyorsa açma
+            const row = e.target.closest('tr');
+            if (!row || row.closest('table') !== table) return;
+            if (row.classList.contains(DETAIL_CLASS)) return;
+            if (!row.classList.contains('tm-scan-clickable')) { markRows(); }
+            if (!row.classList.contains('tm-scan-clickable')) return;
+            toggleRow(table, row, info);
+        });
+    }
+
+    function scan() {
+        document.querySelectorAll('table').forEach(setupTable);
+    }
+
+    scan();
+    let t;
+    new MutationObserver(() => { clearTimeout(t); t = setTimeout(scan, 300); })
+        .observe(document.body, { childList: true, subtree: true });
+})();
