@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Rodeo Buffer Tracking [ExSD paneli + ItemList sütunu]
 // @namespace    rodeo-tote-last-location
-// @version      11.6.0
-// @description  Buffer kartları (cvBUFFERA) + CPT kartları + Lokasyon kartları + toplanmayan ürün şeritleri. 5 Process Path'in (PPMultiSmallMPPB, PPMultiNonSort, PPSingles, PPGiftWrap, PPGiftWrapSingles) PickingPicked tote'larını Inventory History'de paralel arar, en son hareketin Old Bin'ini "Last Location" yazar. ItemList sayfasında "Last Location" sütunu ekler. SIFIRLA / ATAMA YAP uyarıları. v11.1.0: Buffer kategorileri (HAZIR / TOPLAMASI BİTEN / DEVAM EDEN) için process path'e göre ayrılmış özet alanı eklendi (kart/ürün/tote sayıları, buffer adları; tıklayınca ilgili görünüme geçer). v11.0.0: "Buffer Tracking" sekmesi Rodeo'nun TÜM sayfalarında sağ kenarda görünür; ExSD dışı sayfalarda pool linkleri ExSD sayfası arka planda okunarak alınır. Script başka scripte bağımlı DEĞİL (picker verisi picking-console'dan kendi isteğiyle alınır). Panel sağdan sola kayar; başka sekmeye tıklanınca / aynı sekmeye tekrar tıklanınca / Esc ile kapanır. v11.1.1: TRANSSHIPMENTS görünümündeki ExSD adresi 'son ExSD' olarak hatırlanmaz. v11.2.0: Buffer kartlarında toplanmamış shipment'lara bağlı toplanan ürün adetleri gösterilir (satır rozeti, grup başlığı, kalan ürünler başlığı, kart sayacı). v11.5.0: Bağlı tote kontrolü: sıfırlanacak shipment'ın toplanmış ürünlerinin bulunduğu tote'lardaki BAŞKA shipment'lara ait ürünler de listelenir ve "⚠ DOLAYLI" ile işaretlenir. v11.6.0: Auto Dwelling kaldırıldı.
+// @version      11.8.0
+// @description  Buffer kartları (cvBUFFERA) + CPT kartları + Lokasyon kartları + toplanmayan ürün şeritleri. 5 Process Path'in (PPMultiSmallMPPB, PPMultiNonSort, PPSingles, PPGiftWrap, PPGiftWrapSingles) PickingPicked tote'larını Inventory History'de paralel arar, en son hareketin Old Bin'ini "Last Location" yazar. ItemList sayfasında "Last Location" sütunu ekler. SIFIRLA / ATAMA YAP uyarıları. v11.1.0: Buffer kategorileri (HAZIR / TOPLAMASI BİTEN / DEVAM EDEN) için process path'e göre ayrılmış özet alanı eklendi (kart/ürün/tote sayıları, buffer adları; tıklayınca ilgili görünüme geçer). v11.0.0: "Buffer Tracking" sekmesi Rodeo'nun TÜM sayfalarında sağ kenarda görünür; ExSD dışı sayfalarda pool linkleri ExSD sayfası arka planda okunarak alınır. Script başka scripte bağımlı DEĞİL (picker verisi picking-console'dan kendi isteğiyle alınır). Panel sağdan sola kayar; başka sekmeye tıklanınca / aynı sekmeye tekrar tıklanınca / Esc ile kapanır. v11.1.1: TRANSSHIPMENTS görünümündeki ExSD adresi 'son ExSD' olarak hatırlanmaz. v11.2.0: Buffer kartlarında toplanmamış shipment'lara bağlı toplanan ürün adetleri gösterilir (satır rozeti, grup başlığı, kalan ürünler başlığı, kart sayacı). v11.5.0: Bağlı tote kontrolü: sıfırlanacak shipment'ın toplanmış ürünlerinin bulunduğu tote'lardaki BAŞKA shipment'lara ait ürünler de listelenir ve "⚠ DOLAYLI" ile işaretlenir. v11.6.0: "🚚 Araç kartları" görünümü: Outer Scannable ID'deki araçlar (reSM024, rePOPSW03, rsXSA9017 = reSM017 ...) hangi CPT'ye aitse o CPT bölümünde kartlanır; karışık CPT'li araçlar ⚠ ile işaretlenir. v11.7.0: Araç kartlarındaki her batch Rodeo'da (Search) arka planda aranır; batch'in TÜM work pool dağılımı (adet) kartta listelenir. v11.7.1: Araç kartında karışık CPT varsa EN ERKEN CPT satırları kırmızı; konteyner satırlarında dwell; batch ID'leri ve batch'in en uzun dwell'i (buffer kartlarındaki gibi) gösterilir. v11.7.2: rePOPS araçları CPT'leri erken olsa bile en altta ayrı bölümde. v11.7.3: Kart başına yenile kaldırıldı; büyük "↻ Yenile" butonları: ARAÇ KARTLARI başlığında (tüm batch'ler) ve her CPT başlığında (sadece o CPT). v11.8.0: Auto Dwelling kaldırıldı.
 // @author       Suat Can Yasak
 // @match        https://rodeo-dub.amazon.com/*
 // @match        https://rodeo-iad.amazon.com/*
@@ -77,6 +77,19 @@
     const SHIP_EXTRA_POOLS_ON = true;
     const SHIP_EXTRA_RE = /^(Sorted|Packing|Scanned|ProblemSolving|ProcessPartial)/i;
     const SHIP_EXTRA_CONCURRENCY = 2;
+
+    // ARAÇ KARTLARI: Outer Scannable ID (yoksa Scannable ID) araç formatındaysa (reSM024, rePOPSW03, rsXSA9017 ...)
+    // araç -> CPT eşleşmesi gösterilir. Araç önekleri: reSM, rePOPS, reLARGE, rsXSA90
+    const VEH_ON = true;
+    const VEH_RE = /^(reSM|rePOPS|reLARGE|rsXSA90)/i;
+    // Araçtaki batch'ler Rodeo'da (Search?searchKey=<batch>) arka planda aranır, tüm work pool'ları listelenir
+    const VEH_BATCH_ON = true;
+    const VEH_BATCH_CONC = 3;              // aynı anda en fazla batch araması
+    const VEH_BATCH_TTL = 3 * 60 * 1000;   // sonuç bu süre boyunca yeniden aranmaz (yeni "Tara" her zaman yeniden arar)
+    // Aynı aracın farklı yazımları tek kartta birleştirilir: rsXSA9017 -> reSM017
+    const VEH_ALIAS = [[/^rsXSA9(\d{3})$/i, 'reSM$1']];
+    // Araç aranacak ek aşamalar (RebinBuffered ayrıca, PickingPicked tote taramasında okunur)
+    const VEH_POOL_RE = /^(Sort|Rebin(?!Buffered$)|Induct|Pack|Scan|ProblemSolving|ProcessPartial)/i;
 
     // "Toplanmayan ürün" bölge sütunları. HRV KURALI: P-1-A katında A215 ve üzeri adresler "A-HRV".
     const STRIP_ZONES = ['A-HRV', 'A', 'B', 'C', 'D', 'M', 'E'];
@@ -627,6 +640,55 @@
     // Buffer kartları ve lokasyon kartları, CPT kartlarıyla aynı görünümü kullanır
     GM_addStyle(BASE_CSS.split(`#${ID}-cards`).join(`#${ID}-bufs`));
     GM_addStyle(BASE_CSS.split(`#${ID}-cards`).join(`#${ID}-locs`));
+    GM_addStyle(BASE_CSS.split(`#${ID}-cards`).join(`#${ID}-vehs`));
+    GM_addStyle(`
+        #${ID}-vehs { background: #f8fafc; border: 2px solid #475569; border-radius: 12px; padding: 12px; margin-bottom: 26px; }
+        #${ID}-vehs:empty { display: none; margin: 0; padding: 0; border: 0; }
+        #${ID}-vehs .at { background: #475569; color: #fff; }
+        #${ID}-vehs .card { border: 1px solid #94a3b8; }
+        #${ID}-vehs .card.mix { border: 3px solid #dc2626; }
+        #${ID}-vehs .ch .vid { font: 800 17px Consolas, "Courier New", monospace; background: #fff; color: #0f172a; padding: 2px 10px; border-radius: 8px; border: 2px solid #475569; }
+        #${ID}-vehs .ch .vsub { flex-basis: 100%; font: 600 11.5px Arial, sans-serif; color: #475569; }
+        #${ID}-vehs .chip.vmix { background: #dc2626; color: #fff; }
+        #${ID}-vehs .ch .ctime.near { background: #ef4444; color: #fff !important; padding: 0 8px; border-radius: 999px; font-size: 14px; }
+        #${ID}-vehs td.tote { font: 800 14px Consolas, "Courier New", monospace; color: #0f172a; background: #f8fafc; border-left: 5px solid #475569; }
+        #${ID}-vehs td.cpx { color: #b91c1c; font-weight: 800; }
+        #${ID}-vehs tr.vx td { background: #fef2f2; }
+        #${ID}-vehs th:nth-child(1) { width: 30%; }
+        #${ID}-vehs th:nth-child(2) { width: 22%; }
+        #${ID}-vehs th:nth-child(3) { width: 20%; }
+        #${ID}-vehs th:nth-child(4) { width: 16%; }
+        #${ID}-vehs th:nth-child(5) { width: 12%; }
+        #${ID}-vehs td.tote small { display: block; font: 600 10.5px Arial, sans-serif; color: #64748b; }
+        #${ID}-vehs .ch .vbch { background: #fff; color: #334155; border: 1px solid #94a3b8; font-family: Consolas, "Courier New", monospace; }
+        #${ID}-vehs .vbr .chip.mx { font-size: 11.5px; padding: 1px 8px; }
+        #${ID}-vehs .vbat { border-bottom: 1px solid #e2e8f0; background: #f8fafc; padding: 6px 10px 8px; }
+        #${ID}-vehs .vbh { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font: 800 12px "Segoe UI", Arial, sans-serif; color: #334155; margin-bottom: 4px; }
+        #${ID}-vehs .at { display: flex; align-items: center; gap: 10px; }
+        #${ID}-vehs .at .vsp { flex: 1; }
+        #${ID}-vehs .sh .shr { display: flex; align-items: center; gap: 14px; }
+        #${ID}-vehs .vrb { border: 2px solid #fff; background: #fff; color: #1e293b; border-radius: 8px; padding: 6px 16px;
+            font: 800 15px "Segoe UI", Arial, sans-serif; cursor: pointer; white-space: nowrap; box-shadow: 0 1px 4px rgba(0,0,0,.25); opacity: 1 !important; }
+        #${ID}-vehs .vrb:hover { background: #dbeafe; }
+        #${ID}-vehs .vrb:disabled { background: #e2e8f0; color: #475569; cursor: default; }
+        #${ID}-vehs .sh .vrb { font-size: 14px; padding: 4px 14px; }
+        #${ID}-vehs .vbh .vsum { font-weight: 700; }
+        #${ID}-vehs .vbh .vsum .y { color: #b91c1c; }
+        #${ID}-vehs .vbh .vsum .k { color: #92400e; }
+        #${ID}-vehs .vbh .vsum .v { color: #15803d; }
+        #${ID}-vehs .vbr { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 4px 0; border-top: 1px dashed #e2e8f0; font-size: 12px; }
+        #${ID}-vehs .vbr:first-of-type { border-top: 0; }
+        #${ID}-vehs .vbr .vbid { font: 800 12.5px Consolas, "Courier New", monospace; margin-right: 4px; white-space: nowrap; }
+        #${ID}-vehs .vbr .vbid a { color: #1d4ed8; }
+        #${ID}-vehs .vbr .vbid small { font: 600 11px Arial, sans-serif; color: #64748b; margin-left: 4px; }
+        #${ID}-vehs .vbr .wpc { display: inline-block; padding: 1px 8px; border-radius: 9px; font: 700 11.5px/18px Arial, sans-serif; white-space: nowrap; }
+        #${ID}-vehs .vbr .wpc b { font-weight: 800; margin-left: 3px; }
+        #${ID}-vehs .vbr .wpc.nyp { outline: 2px solid #dc2626; }
+        #${ID}-vehs .vbr .vbt { font: 800 11.5px Arial, sans-serif; color: #334155; margin-left: 2px; white-space: nowrap; }
+        #${ID}-vehs .vbr .vbw { color: #64748b; font-style: italic; }
+        #${ID}-vehs .vbr .vbe { color: #b91c1c; font-weight: 700; }
+        #${ID}-vehs .vbr .vbe a { cursor: pointer; text-decoration: underline; margin-left: 6px; }
+    `);
 
     // Uyarı (SIFIRLA / ATAMA YAP) stilleri: buffer kartlarında ve şerit alanında ortak kullanılır
     const WARN_CSS = `
@@ -1434,6 +1496,8 @@
     let bufInfo = new Map();      // normalize Pick Batch ID -> { batch, pps:Set, cptTs, cptRaw, live }
     let bufApi = null, bufCtx = null;
     let bufRemainOk = false;
+    let bufVeh = new Map();      // araç adı -> { name, ids:Set, recs:[] }
+    let vehList = [], vehSecs = [];
     let bufList = [];
     let secList = [];
     let stripList = [];
@@ -1441,7 +1505,7 @@
     let locList = [];
     let locSecs = [];
     let locSig = '';
-    let viewKey = '';             // Görünüm: '' | ready | done | run | strip | cpt | loc
+    let viewKey = '';             // Görünüm: '' | ready | done | run | strip | cpt | veh | loc
     let stripSort = { key: 'cpt', dir: 1 };
     let liveSink = new Map();
     let prioCpts = new Set();
@@ -1452,7 +1516,7 @@
     const IDB_STORE = 'kv';
     const PREF_SORTS = ['dwellAsc', 'dwellDesc', 'loc'];
     const PREF_ZOOMS = ['1', '1.15', '1.3'];
-    const PREF_VIEWS = ['', 'ready', 'done', 'run', 'strip', 'cpt', 'loc'];
+    const PREF_VIEWS = ['', 'ready', 'done', 'run', 'strip', 'cpt', 'veh', 'loc'];
     let prefZoom = '1';
     let prefPrio = '';
     const idbP = new Promise(resolve => {
@@ -1614,6 +1678,26 @@
         a.push(rec);
     }
 
+    // ---- ARAÇ kaydı ----
+    const vehName = id => {
+        const v = clean(id);
+        for (const [re, to] of VEH_ALIAS) if (re.test(v)) return v.replace(re, to);
+        return v;
+    };
+    const vehIdOf = (outer, loc) => [outer, loc].map(clean).find(v => v && VEH_RE.test(v) && !BUFFER_RE.test(v) && !TOTE_RE.test(v)) || '';
+    // rec: { outer, cont, cptRaw, pp, pool, qty, shipId, dwellRaw }
+    function noteVeh(map, rec) {
+        if (!map || !VEH_ON || !rec) return;
+        const id = vehIdOf(rec.outer, rec.cont);
+        if (!id) return;
+        const k = vehName(id);
+        let e = map.get(k);
+        if (!e) { e = { name: k, ids: new Set(), recs: [] }; map.set(k, e); }
+        e.ids.add(id);
+        const dm = durationMinutes(rec.dwellRaw || '');
+        e.recs.push({ ...rec, veh: id, cptTs: cptTime(rec.cptRaw), dwellMin: Number.isFinite(dm) ? dm : null });
+    }
+
     const PP_COLORS = {
         ppmultismallmppb: ['#dbeafe', '#1e40af'],
         ppmultinonsort: ['#fce7f3', '#9d174d'],
@@ -1748,7 +1832,7 @@
     }
 
     // Pool taraması: tote listesini çıkarır. Her sayfadan sonra yeni tote'lar onNew ile hemen aramaya verilir.
-    async function scanPool(pool, url, onPage, sink, onNew, dwellMap, shipMap, ctx, infoMap, toteMap) {
+    async function scanPool(pool, url, onPage, sink, onNew, dwellMap, shipMap, ctx, infoMap, toteMap, vehMap) {
         let next = withPathFilter(url, PP_NAMES);
         const seen = new Set();
         let pages = 0;
@@ -1785,6 +1869,11 @@
             for (const tr of table.querySelectorAll('tbody tr')) {
                 if (tr.children.length < h.length) continue;
                 if (cPp >= 0 && !isAllowedPp(get(tr, cPp))) continue;
+                if (vehMap) noteVeh(vehMap, {
+                    outer: cOut >= 0 ? get(tr, cOut) : '', cont: cSid >= 0 ? get(tr, cSid) : '', cptRaw: get(tr, cCpt), pp: get(tr, cPp),
+                    pool: cWp >= 0 ? get(tr, cWp) : pool, qty: cQty >= 0 ? (parseInt(get(tr, cQty).replace(/\D/g, ''), 10) || 1) : 1,
+                    shipId: get(tr, cShip), dwellRaw: cDwell >= 0 ? cleanDwell(get(tr, cDwell)) : '', batch: cBatch >= 0 ? get(tr, cBatch) : ''
+                });
                 if (dwellMap && cBatch >= 0 && cDwell >= 0) noteDwell(dwellMap, get(tr, cBatch), durationMinutes(cleanDwell(get(tr, cDwell))));
                 if (infoMap && cBatch >= 0) noteBatchInfo(infoMap, get(tr, cBatch), get(tr, cPp), get(tr, cCpt), false);
                 if (ctx && cBatch >= 0) ctxNote(ctx, get(tr, cBatch), cQty >= 0 ? (parseInt(get(tr, cQty).replace(/\D/g, ''), 10) || 1) : 1, cDemP >= 0 ? get(tr, cDemP) : '');
@@ -1836,8 +1925,9 @@
     }
 
     // RebinBuffered taraması: Pick Batch ID -> { buffers: Set(cvBUFFERA..), pps: Set }
-    async function scanRebin(url, onPage, map, dwellMap, shipMap, ctx, infoMap, toteMap) {
-        let next = withPathFilter(url, BUFFER_PP_NAMES);
+    async function scanRebin(url, onPage, map, dwellMap, shipMap, ctx, infoMap, toteMap, vehMap) {
+        // Araçlar için tüm process path'ler okunur; buffer işlemleri aşağıda yine sadece BUFFER_PP için yapılır
+        let next = withPathFilter(url, vehMap ? PP_NAMES : BUFFER_PP_NAMES);
         const seen = new Set();
         let pages = 0;
         while (next && !seen.has(next) && pages < MAX_PAGES) {
@@ -1868,6 +1958,11 @@
             for (const tr of table.querySelectorAll('tbody tr')) {
                 if (tr.children.length < h.length) continue;
                 const pp = cPp >= 0 ? clean(tr.children[cPp].textContent) : '';
+                if (vehMap && (cPp < 0 || isAllowedPp(pp))) noteVeh(vehMap, {
+                    outer: clean(tr.children[cOuter].textContent), cont: gv(tr, cSid), cptRaw: gv(tr, cCpt), pp, pool: 'RebinBuffered',
+                    qty: cQty >= 0 ? (parseInt(gv(tr, cQty).replace(/\D/g, ''), 10) || 1) : 1, shipId: gv(tr, cShip),
+                    dwellRaw: cDwell >= 0 ? cleanDwell(gv(tr, cDwell)) : '', batch: gv(tr, cBatch)
+                });
                 if (cPp >= 0 && !BUFFER_PP.includes(ppKey(pp))) continue;
                 const outer = clean(tr.children[cOuter].textContent);
                 if (ctx) ctxNote(ctx, clean(tr.children[cBatch].textContent), cQty >= 0 ? (parseInt(gv(tr, cQty).replace(/\D/g, ''), 10) || 1) : 1, cDem >= 0 ? gv(tr, cDem) : '');
@@ -1967,8 +2062,8 @@
     }
 
     // Ek aşamalar (Sorted, Packing, Scanned...): sadece kalan ürünü olan shipment'ların (want) diğer ürünleri alınır.
-    async function scanShipPool(pool, url, onPage, shipMap, want, dwellMap, ctx, infoMap, toteMap) {
-        let next = withPathFilter(url, BUFFER_PP_NAMES);
+    async function scanShipPool(pool, url, onPage, shipMap, want, dwellMap, ctx, infoMap, toteMap, vehMap, vehOnly) {
+        let next = withPathFilter(url, vehMap ? PP_NAMES : BUFFER_PP_NAMES);
         const seen = new Set();
         let pages = 0;
         while (next && !seen.has(next) && pages < MAX_PAGES) {
@@ -1997,6 +2092,13 @@
             const gv = (tr, i) => (i >= 0 && tr.children[i] ? clean(tr.children[i].textContent) : '');
             for (const tr of table.querySelectorAll('tbody tr')) {
                 if (tr.children.length < h.length) continue;
+                if (vehMap && (cPp < 0 || isAllowedPp(gv(tr, cPp)))) noteVeh(vehMap, {
+                    outer: gv(tr, cOut), cont: gv(tr, cSid), cptRaw: gv(tr, cCpt), pp: gv(tr, cPp), pool: cWp >= 0 ? gv(tr, cWp) : pool,
+                    qty: cQty >= 0 ? (parseInt(gv(tr, cQty).replace(/\D/g, ''), 10) || 1) : 1, shipId: gv(tr, cShip),
+                    dwellRaw: cDwell >= 0 ? cleanDwell(gv(tr, cDwell)) : '', batch: gv(tr, cBatch)
+                });
+                // Sadece araç için okunan aşama (Sorted vb. dışındakiler): buffer / shipment işlemleri yapılmaz
+                if (vehOnly) continue;
                 if (cPp >= 0 && !BUFFER_PP.includes(ppKey(gv(tr, cPp)))) continue;
                 if (cBatch >= 0) {
                     const bt = gv(tr, cBatch);
@@ -2100,6 +2202,7 @@
                             <button type="button" class="vb" data-view="run" title="Toplaması süren kartlar (+ kalan ürün şeritleri)">⏳ Buffer: toplaması SÜRENLER</button>
                             <button type="button" class="vb" data-view="strip" title="Toplaması devam eden batch'lerin PickingNotYetPicked ürünleri">📋 Toplanmayan ürün şeritleri</button>
                             <button type="button" class="vb" data-view="cpt" title="Sadece CPT kartları">🕒 CPT kartları</button>
+                            <button type="button" class="vb" data-view="veh" title="Araçlar (reSM, rePOPSW, rsXSA9...) hangi CPT'ye ait: CPT bölümlerine göre araç kartları">🚚 Araç kartları</button>
                             <button type="button" class="vb" data-view="loc" title="Her kat için (P-2-A gibi) tote kartları">📍 Lokasyon kartları</button>
                         </span>
                         <select id="${ID}-zoom" title="Kart yazı boyutu (seçimin hatırlanır)">
@@ -2200,6 +2303,7 @@
         rows = [];
         rowById = new Map();
         locList = []; locSecs = []; locSig = '';
+        vbReset();
         const body = overlay.querySelector(`#${ID}-body`);
         body.innerHTML = `<div id="${ID}-msg">ItemList okunuyor…</div>`;
         const sink = new Map();
@@ -2215,6 +2319,7 @@
         const shipMap = new Map();
         const toteMap = new Map();
         const infoMap = new Map();
+        const vehMap = VEH_ON ? new Map() : null;
         const ctx = newScanCtx();
         let foundCount = 0;
         let prioTimer = null;
@@ -2243,14 +2348,14 @@
                     await scanPool(p, links[p], (pool, page) => {
                         progress[pool] = page;
                         setStatus(`Okunuyor: ${Object.entries(progress).map(([k, v]) => `${k} (s.${v})`).join(' · ')} · ${foundCount} tote, aramalar başladı`);
-                    }, sink, onNew, dwellMap, shipMap, ctx, infoMap, toteMap);
+                    }, sink, onNew, dwellMap, shipMap, ctx, infoMap, toteMap, vehMap);
                 } catch (e) { errors.push(`${p}: ${e.message}`); }
             }
         };
         const batchMap = new Map();
         const rebinUrl = readRebinLink(src.doc, src.base);
         const rebinTask = rebinUrl
-            ? scanRebin(rebinUrl, (pool, page) => { progress[pool] = page; }, batchMap, dwellMap, shipMap, ctx, infoMap, toteMap).catch(e => { errors.push(e.message); })
+            ? scanRebin(rebinUrl, (pool, page) => { progress[pool] = page; }, batchMap, dwellMap, shipMap, ctx, infoMap, toteMap, vehMap).catch(e => { errors.push(e.message); })
             : Promise.resolve(errors.push('ExSD tablosunda RebinBuffered satırı yok, buffer kartları gösterilemiyor.'));
         const npMap = new Map();
         const npInfo = readNotPickedInfo(src.doc, src.base);
@@ -2261,13 +2366,13 @@
             : Promise.resolve(npInfo.seen ? (npGood = true) : errors.push('ExSD tablosunda PickingNotYetPicked satırı yok, toplama durumu gösterilemiyor.'));
         const allLinks = readAllPoolLinks(src.doc, src.base);
         const extraTask = npTask.then(async () => {
-            if (!SHIP_EXTRA_POOLS_ON) return;
             const want = new Set();
             for (const arr of npItems.values()) arr.forEach(it => { if (it.shipId) want.add(it.shipId); });
-            const qx = Object.entries(allLinks).filter(([k]) => SHIP_EXTRA_RE.test(k));
+            const isShip = k => SHIP_EXTRA_POOLS_ON && SHIP_EXTRA_RE.test(k);
+            const qx = Object.entries(allLinks).filter(([k]) => isShip(k) || (vehMap && VEH_POOL_RE.test(k) && !/^RebinBuffered$/i.test(k)));
             const xw = async () => {
                 for (let e; (e = qx.shift());) {
-                    try { await scanShipPool(e[0], e[1], (pool, page) => { progress[pool] = page; }, shipMap, want, dwellMap, ctx, infoMap, toteMap); }
+                    try { await scanShipPool(e[0], e[1], (pool, page) => { progress[pool] = page; }, shipMap, want, dwellMap, ctx, infoMap, toteMap, vehMap, !isShip(e[0])); }
                     catch (err) { errors.push(err.message); }
                 }
             };
@@ -2281,12 +2386,12 @@
         await Promise.all([rebinTask, npTask, extraTask, apiTask, inScanTask, ...Array.from({ length: SCAN_CONCURRENCY }, worker)]);
         if (token !== scanToken || !overlay) return;
         ctxResolve(ctx, inScanArr);
-        bufRemain = npMap; bufRemainOk = npGood; bufItems = npItems; bufDwell = dwellMap; bufShip = shipMap; bufTote = toteMap; bufApi = apiMap; bufCtx = ctx; bufInfo = infoMap;
+        bufRemain = npMap; bufRemainOk = npGood; bufItems = npItems; bufDwell = dwellMap; bufShip = shipMap; bufTote = toteMap; bufApi = apiMap; bufCtx = ctx; bufInfo = infoMap; bufVeh = vehMap || new Map();
         listMs = Date.now() - scanT0; listDone = true; paintTimer();
         refreshPrioSelect();
         Loc.reprioritize();
 
-        if (!sink.size && !npMap.size) {
+        if (!sink.size && !npMap.size && !bufVeh.size) {
             doneMs = listMs; stopStopwatch(); paintTimer();
             body.innerHTML = `<div id="${ID}-msg" class="${errors.length ? 'err' : ''}">${esc(errors[0] || 'Seçilen pool\'larda istenen 5 process path\'te tsXSA ile başlayan tote bulunamadı.')}</div>`;
             setStatus('');
@@ -2307,7 +2412,7 @@
     // ---- kartlar ----
     function buildTable(errors) {
         const body = overlay.querySelector(`#${ID}-body`);
-        body.innerHTML = `${errors.length ? `<div id="${ID}-msg" class="err">${esc(errors.join(' | '))}</div>` : ''}<div id="${ID}-bsum"></div><div id="${ID}-bufs"></div><div id="${ID}-strips"></div><div id="${ID}-cards"></div><div id="${ID}-locs"></div>`;
+        body.innerHTML = `${errors.length ? `<div id="${ID}-msg" class="err">${esc(errors.join(' | '))}</div>` : ''}<div id="${ID}-bsum"></div><div id="${ID}-bufs"></div><div id="${ID}-strips"></div><div id="${ID}-cards"></div><div id="${ID}-vehs"></div><div id="${ID}-locs"></div>`;
 
         for (const r of rows) {
             const tr = document.createElement('tr');
@@ -3174,6 +3279,406 @@
         }
     }
 
+    // ==============================================================
+    // ARAÇ KARTLARI: araç (Outer Scannable ID: reSM024, rePOPSW03, rsXSA9017=reSM017 ...) -> CPT.
+    // Bölümler CPT'ye göre (en erken CPT önce); araç, içindeki en erken CPT'nin bölümünde yer alır.
+    // Araçta birden fazla CPT varsa kart kırmızı çerçeve + "⚠ N CPT" ile işaretlenir, farklı CPT satırları kırmızı yazılır.
+    // ==============================================================
+    // ---- ARAÇ BATCH ARAMASI (Rodeo Search, arka planda) ----
+    // Sonuç: batch -> { state: 'wait'|'ok'|'err', pools: Map(workPool -> { qty, rows, ships:Set }), qty, rows, total, partial, msg, t }
+    const VB = { res: new Map(), els: new Map(), blocks: [], btns: [], q: [], running: 0, gen: 0, titleEl: null };
+    const batchSearchUrl = b => `${location.origin}/${encodeURIComponent(fcName)}/Search?searchKey=${encodeURIComponent(b)}`;
+    const WP_ORDER = [/NotYetPicked/i, /^PickingPicked/i, /^Picking/i, /^Rebin/i, /^Sort/i, /^Induct/i, /^Pack/i, /^Scan/i, /Slam|Ship|Load|Stag/i, /Problem/i];
+    const wpRank = wp => { const i = WP_ORDER.findIndex(re => re.test(wp)); return i < 0 ? WP_ORDER.length : i; };
+    const wpColor = wp => (/NotYetPicked/i.test(wp) ? ['#fee2e2', '#991b1b']
+        : /^PickingPicked/i.test(wp) ? ['#fef3c7', '#92400e']
+        : /^Rebin/i.test(wp) ? ['#fce7f3', '#9d174d']
+        : /^Sort/i.test(wp) ? ['#dcfce7', '#166534']
+        : /^Pack/i.test(wp) ? ['#dbeafe', '#1e40af']
+        : /^Scan|Slam|Ship|Load|Stag/i.test(wp) ? ['#e0e7ff', '#3730a3']
+        : /Problem/i.test(wp) ? ['#fecaca', '#7f1d1d']
+        : ['#e2e8f0', '#334155']);
+
+    // Rodeo arama sonuç sayfasındaki tabloyu oku (başlıkta "Work Pool" olan tablo; satır başındaki başlıksız hücreler için sağdan hizalanır)
+    function parseBatchSearch(doc, batch) {
+        let table = doc.querySelector('.result-table');
+        let hr = table && table.querySelector('thead tr');
+        const hasWp = r => [...r.children].some(c => /work pool/i.test(clean(c.textContent)));
+        if (!hr || !hasWp(hr)) {
+            table = null; hr = null;
+            for (const t of doc.querySelectorAll('table')) {
+                const r = [...t.rows].find(hasWp);
+                if (r) { table = t; hr = r; }   // en içteki (sonuncu) tablo kalır
+            }
+        }
+        if (!table || !hr) return null;
+        const h = [...hr.children].map(c => clean(c.textContent).replace(/[↕↑↓▲▼]/g, '').trim());
+        const ix = re => h.findIndex(x => re.test(x));
+        const cWp = ix(/work pool/i), cQty = ix(/^quantity/i), cB = ix(/pick batch/i), cDw = ix(/dwell/i);
+        const cShip = h.findIndex(x => /shipment id/i.test(x) && !/outer/i.test(x));
+        if (cWp < 0) return null;
+        const out = [];
+        for (const tr of table.querySelectorAll('tr')) {
+            if (tr === hr || tr.closest('thead') || tr.querySelector('th')) continue;
+            if (tr.closest('table') !== table) continue;
+            const cells = [...tr.children];
+            if (cells.length < Math.min(3, h.length)) continue;
+            const off = Math.max(0, cells.length - h.length);
+            const g = i => (i >= 0 && cells[i + off] ? clean(cells[i + off].textContent) : '');
+            const b = g(cB);
+            if (cB >= 0 && b && b !== '-' && normB(b) !== normB(batch)) continue;
+            const wp = g(cWp);
+            if (!wp) continue;
+            const dm = cDw >= 0 ? durationMinutes(cleanDwell(g(cDw))) : Infinity;
+            out.push({ wp, qty: cQty >= 0 ? (parseInt(g(cQty).replace(/\D/g, ''), 10) || 1) : 1, ship: g(cShip), dwellMin: Number.isFinite(dm) ? dm : null });
+        }
+        return out;
+    }
+
+    async function searchBatch(batch) {
+        let next = batchSearchUrl(batch);
+        const seen = new Set();
+        let pages = 0;
+        const res = { pools: new Map(), qty: 0, rows: 0, total: null, partial: false };
+        while (next && !seen.has(next) && pages < MAX_PAGES) {
+            seen.add(next);
+            pages++;
+            const doc = await fetchDoc(next);
+            if (pages === 1) {
+                const m = (doc.body ? doc.body.textContent : '').match(/Showing\s+[\d,]+\s*-\s*[\d,]+\s+of\s+([\d,]+)\s+results?/i);
+                if (m) res.total = parseInt(m[1].replace(/,/g, ''), 10);
+                if (res.total === 0) break;
+            }
+            const rows = parseBatchSearch(doc, batch);
+            if (!rows) {
+                if (pages === 1) throw new Error(res.total == null ? 'Rodeo\'dan beklenmeyen sayfa geldi (oturum kapalı olabilir)' : 'Sonuç tablosunda Work Pool sütunu yok');
+                break;
+            }
+            for (const r of rows) {
+                let e = res.pools.get(r.wp);
+                if (!e) { e = { qty: 0, rows: 0, ships: new Set(), dMax: null }; res.pools.set(r.wp, e); }
+                e.qty += r.qty; e.rows++;
+                if (r.ship && r.ship !== '-') e.ships.add(r.ship);
+                if (r.dwellMin != null && (e.dMax == null || r.dwellMin > e.dMax)) e.dMax = r.dwellMin;
+                res.qty += r.qty; res.rows++;
+            }
+            next = nextPageUrl(doc, next);
+        }
+        if (next && !seen.has(next)) res.partial = true;
+        return res;
+    }
+
+    function vbReset() {
+        VB.gen++;
+        VB.res = new Map();
+        VB.q.length = 0;
+    }
+
+    function vbRequest(batches, force) {
+        if (!VEH_BATCH_ON) return;
+        for (const b of batches) {
+            if (!b || b === '-') continue;
+            const r = VB.res.get(b);
+            if (!force && r && (r.state === 'wait' || (r.state === 'ok' && Date.now() - r.t < VEH_BATCH_TTL))) continue;
+            if (r && r.state === 'wait' && VB.q.includes(b)) continue;
+            VB.res.set(b, { state: 'wait' });
+            if (!VB.q.includes(b)) VB.q.push(b);
+            vbPaint(b);
+        }
+        vbPump();
+    }
+
+    function vbPump() {
+        while (VB.running < VEH_BATCH_CONC && VB.q.length) {
+            const b = VB.q.shift();
+            const gen = VB.gen;
+            VB.running++;
+            searchBatch(b).then(
+                r => { if (gen === VB.gen) VB.res.set(b, Object.assign({ state: 'ok', t: Date.now() }, r)); },
+                e => { if (gen === VB.gen) VB.res.set(b, { state: 'err', msg: (e && e.message) || String(e), t: Date.now() }); }
+            ).finally(() => {
+                VB.running--;
+                if (gen === VB.gen) { vbPaint(b); vbProgress(); }
+                vbPump();
+            });
+        }
+        vbProgress();
+    }
+
+    function vbProgress() {
+        // Yenile butonları: kendi batch'lerinden aranan varsa "Yenileniyor x/y"
+        for (const bt of VB.btns) {
+            const n = bt.batches.length;
+            const done = bt.batches.filter(b => { const r = VB.res.get(b); return r && r.state !== 'wait'; }).length;
+            const busy = done < n;
+            bt.el.disabled = busy || !n;
+            bt.el.textContent = busy ? `⏳ Yenileniyor ${done}/${n}` : '↻ Yenile';
+        }
+        if (!VB.titleEl) return;
+        const all = [...VB.els.keys()];
+        if (!all.length) { VB.titleEl.textContent = ''; return; }
+        const done = all.filter(b => { const r = VB.res.get(b); return r && r.state !== 'wait'; }).length;
+        const err = all.filter(b => { const r = VB.res.get(b); return r && r.state === 'err'; }).length;
+        VB.titleEl.textContent = done < all.length
+            ? ` · 🔎 Batch araması ${done}/${all.length}…`
+            : ` · 🔎 ${all.length} batch arandı${err ? ` (⚠ ${err} hata)` : ''}`;
+    }
+
+    // Batch'in en uzun dwell'i: taramada okunan tüm aşamalar (buffer kartlarındaki gibi) + Rodeo aramasındaki tüm work pool'lar
+    function batchMaxDwell(b) {
+        let m = bufDwell.has(normB(b)) ? bufDwell.get(normB(b)) : null;
+        const r = VB.res.get(b);
+        if (r && r.state === 'ok') r.pools.forEach(e => { if (e.dMax != null && (m == null || e.dMax > m)) m = e.dMax; });
+        return m;
+    }
+    const mxChip = (m, tip) => (m != null ? `<span class="chip mx" title="${esc(tip)}">⏱ ${esc(fmtMin(m))}</span>` : '');
+
+    // Bir batch satırını (araç kartı içinde) çiz
+    function vbRowHtml(b, inVeh) {
+        const r = VB.res.get(b);
+        const head = `<span class="vbid"><a href="${esc(batchSearchUrl(b))}" target="_blank" rel="noopener" title="Rodeo'da aç">Batch ${esc(b)}</a><small>araçta ${inVeh}</small></span>` +
+            mxChip(batchMaxDwell(b), "Batch'in en uzun dwell'i (tüm work pool'lar)");
+        if (!r || r.state === 'wait') return head + '<span class="vbw">Rodeo\'da aranıyor…</span>';
+        if (r.state === 'err') return head + `<span class="vbe">⚠ ${esc(r.msg)}</span>`;
+        if (!r.pools.size) return head + '<span class="vbw">Rodeo\'da kayıt bulunamadı</span>';
+        const pools = [...r.pools.entries()].sort((a, c) => (wpRank(a[0]) - wpRank(c[0])) || a[0].localeCompare(c[0]));
+        return head + pools.map(([wp, e]) => {
+            const [bg, fg] = wpColor(wp);
+            const tip = `${wp}: ${e.qty} adet · ${e.rows} satır · ${e.ships.size} shipment${e.dMax != null ? ' · en uzun dwell ' + fmtMin(e.dMax) : ''}`;
+            return `<span class="wpc${/NotYetPicked/i.test(wp) ? ' nyp' : ''}" style="background:${bg};color:${fg}" title="${esc(tip)}">${esc(shortPool(wp))}<b>${e.qty}</b></span>`;
+        }).join('') + `<span class="vbt" title="${r.rows} satır${r.total != null ? ' · Rodeo toplam ' + r.total + ' sonuç' : ''}">Σ ${r.qty}${r.partial ? ' (eksik: sayfa sınırı)' : ''}</span>`;
+    }
+
+    function vbBlockSum(blk) {
+        let ok = 0, nyp = 0, nypB = 0, pick = 0, err = 0;
+        for (const b of blk.batches) {
+            const r = VB.res.get(b);
+            if (!r || r.state === 'wait') continue;
+            if (r.state === 'err') { err++; continue; }
+            ok++;
+            let n = 0;
+            r.pools.forEach((e, wp) => { if (/NotYetPicked/i.test(wp)) n += e.qty; else if (/^PickingPicked/i.test(wp)) pick += e.qty; });
+            if (n) { nyp += n; nypB++; }
+        }
+        const tot = blk.batches.length;
+        let h = `${ok + err}/${tot} batch okundu`;
+        if (err) h += ` · <span class="y">⚠ ${err} hata</span>`;
+        if (ok) {
+            h += nyp ? ` · <span class="y">⏳ ${nyp} ürün toplanmadı (${nypB} batch)</span>` : ' · <span class="v">✅ toplanmamış ürün yok</span>';
+            if (pick) h += ` · <span class="k">📥 ${pick} ürün PickingPicked</span>`;
+        }
+        blk.sumEl.innerHTML = h;
+        if (blk.mxEl) {
+            let m = blk.localMax;
+            for (const b of blk.batches) { const d = batchMaxDwell(b); if (d != null && (m == null || d > m)) m = d; }
+            blk.mxEl.innerHTML = mxChip(m, "Bu araçtaki batch'lerin en uzun dwell'i");
+        }
+    }
+
+    function vbPaint(b) {
+        for (const x of VB.els.get(b) || []) x.el.innerHTML = vbRowHtml(b, x.inVeh);
+        for (const blk of VB.blocks) if (blk.batches.includes(b)) vbBlockSum(blk);
+    }
+
+    function vbButton(batches, title) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'vrb';
+        btn.textContent = '↻ Yenile';
+        btn.title = title;
+        const list = [...new Set(batches)];
+        btn.addEventListener('click', e => { e.stopPropagation(); vbRequest(list, true); });
+        VB.btns.push({ el: btn, batches: list });
+        return btn;
+    }
+
+    function buildVehCards() {
+        const wrap = overlay && overlay.querySelector(`#${ID}-vehs`);
+        if (!wrap) return;
+        vehList = [];
+        vehSecs = [];
+        VB.els = new Map();
+        VB.blocks = [];
+        VB.titleEl = null;
+        VB.btns = [];
+        wrap.textContent = '';
+        if (!bufVeh || !bufVeh.size) return;
+        const nat = (a, b) => String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' });
+
+        const vehs = [];
+        for (const v of bufVeh.values()) {
+            const cpts = new Map();      // cptRaw -> { ts, qty }
+            const conts = new Map();     // konteyner + CPT -> satır
+            const ships = new Set(), pps = new Set(), pools = new Set();
+            const bq = new Map();        // batch -> araçtaki adet
+            let qty = 0, dMax = null;
+            for (const r of v.recs) {
+                const bt = clean(r.batch);
+                if (bt && bt !== '-') bq.set(bt, (bq.get(bt) || 0) + (r.qty || 1));
+                const raw = r.cptRaw && r.cptRaw !== '-' ? r.cptRaw : '';
+                const c = cpts.get(raw) || { ts: r.cptTs, qty: 0 };
+                c.qty += r.qty || 1;
+                cpts.set(raw, c);
+                const cont = clean(r.cont) && clean(r.cont) !== '-' && clean(r.cont) !== r.veh ? clean(r.cont) : r.veh;
+                const ck = cont + '||' + raw;
+                let e = conts.get(ck);
+                if (!e) { e = { cont, cptRaw: raw, cptTs: r.cptTs, pools: new Set(), qty: 0, ships: new Set(), dMax: null, batches: new Set() }; conts.set(ck, e); }
+                e.qty += r.qty || 1;
+                if (bt && bt !== '-') e.batches.add(bt);
+                if (r.pool) e.pools.add(r.pool);
+                if (clean(r.shipId) && r.shipId !== '-') { e.ships.add(clean(r.shipId)); ships.add(clean(r.shipId)); }
+                if (r.dwellMin != null && (e.dMax == null || r.dwellMin > e.dMax)) e.dMax = r.dwellMin;
+                if (r.dwellMin != null && (dMax == null || r.dwellMin > dMax)) dMax = r.dwellMin;
+                if (r.pp && r.pp !== '-') pps.add(r.pp);
+                if (r.pool) pools.add(r.pool);
+                qty += r.qty || 1;
+            }
+            const cptArr = [...cpts.entries()].sort((a, b) => (a[1].ts === b[1].ts ? 0 : a[1].ts < b[1].ts ? -1 : 1));
+            const [mainRaw, mainC] = cptArr[0] || ['', { ts: Infinity }];
+            vehs.push({ v, cptArr, mainRaw, mainTs: mainC.ts, conts: [...conts.values()], ships, pps, pools, qty, dMax, bq });
+        }
+
+        // CPT bölümleri
+        // rePOPS araçları CPT'leri erken olsa bile en altta, ayrı bir bölümde
+        const isPops = x => /^rePOPS/i.test(x.v.name);
+        const secs = new Map();
+        const pops = { raw: '', ts: Infinity, list: [], pops: true };
+        for (const x of vehs) {
+            if (isPops(x)) { pops.list.push(x); continue; }
+            let s = secs.get(x.mainRaw);
+            if (!s) { s = { raw: x.mainRaw, ts: x.mainTs, list: [] }; secs.set(x.mainRaw, s); }
+            s.list.push(x);
+        }
+        const secArr = [...secs.values()].sort((a, b) => (a.ts === b.ts ? 0 : a.ts < b.ts ? -1 : 1));
+        if (pops.list.length) secArr.push(pops);
+        const mixN = vehs.filter(x => x.cptArr.length > 1).length;
+        const at = makeAreaTitle(`🚚 ARAÇ KARTLARI · ${vehs.length} araç · ${secArr.filter(x => !x.pops).length} CPT${pops.list.length ? ` · ${pops.list.length} rePOPS` : ''}${mixN ? ` · ⚠ ${mixN} araçta karışık CPT` : ''}`);
+        VB.titleEl = document.createElement('span');
+        at.appendChild(VB.titleEl);
+        const atSp = document.createElement('span');
+        atSp.className = 'vsp';
+        at.appendChild(atSp);
+        const allB = [];
+        vehs.forEach(x => x.bq.forEach((_, b) => allB.push(b)));
+        at.appendChild(vbButton(allB, "Tüm araç kartlarındaki (bütün CPT'ler) batch'leri Rodeo'da yeniden ara"));
+        wrap.appendChild(at);
+        const allBatches = new Set();
+
+        for (const s of secArr) {
+            s.list.sort((a, b) => (s.pops ? ((a.mainTs === b.mainTs ? 0 : a.mainTs < b.mainTs ? -1 : 1)) : 0) || nat(a.v.name, b.v.name));
+            const cardEls = [];
+            let secQty = 0;
+            for (const x of s.list) {
+                secQty += x.qty;
+                const mix = x.cptArr.length > 1;
+                const ppChips = [...x.pps].sort((a, b) => ppRank(a) - ppRank(b)).map(p => {
+                    const [bg, fg] = ppColor(p);
+                    return `<span class="chip" style="background:${bg};color:${fg}">${esc(shortPp(p))}</span>`;
+                }).join(' ');
+                const others = [...x.v.ids].filter(id => id !== x.v.name);
+                const mixHtml = mix
+                    ? `<span class="chip vmix" title="Bu araçta farklı CPT'ler var:\n${esc(x.cptArr.map(([r, c]) => `${r ? fmtCpt(r) : 'CPT yok'}: ${c.qty} ürün`).join('\n'))}">⚠ ${x.cptArr.length} CPT</span>`
+                    : '';
+                const bIds = [...x.bq.keys()].sort((a, b) => nat(a, b));
+                const bChips = bIds.slice(0, 6).map(b => `<span class="chip vbch" title="Batch ${esc(b)} · araçta ${x.bq.get(b)} ürün">📦 ${esc(b)}</span>`).join(' ') +
+                    (bIds.length > 6 ? ` <span class="chip vbch" title="${esc(bIds.slice(6).join(', '))}">+${bIds.length - 6} batch</span>` : '');
+                let hMax = x.dMax;
+                for (const b of bIds) { const d = batchMaxDwell(b); if (d != null && (hMax == null || d > hMax)) hMax = d; }
+                const card = document.createElement('div');
+                card.className = 'card' + (mix ? ' mix' : '');
+                card.innerHTML = `
+                    <div class="ch" style="background:#e2e8f0">
+                        <span class="vid" title="${esc([...x.v.ids].join(', '))}">🚚 ${esc(x.v.name)}</span>
+                        ${ppChips}
+                        <span class="ctime" title="Araçtaki en erken CPT">CPT ${esc(x.mainRaw ? fmtCpt(x.mainRaw) : '-')}</span>
+                        ${mixHtml}
+                        <span class="vmxw">${mxChip(hMax, "Bu araçtaki batch'lerin en uzun dwell'i")}</span>
+                        ${bChips}
+                        <span class="ccnt"></span>
+                        <span class="crem"></span>
+                        <span class="vsub">${others.length ? `Okunan ID: ${esc(others.join(', '))} · ` : ''}Aşama: ${esc([...x.pools].map(shortPool).join(', ') || '-')}${x.dMax != null ? ` · ⏱ en uzun ${esc(fmtMin(x.dMax))}` : ''}</span>
+                    </div>
+                    <table><thead><tr><th>Konteyner</th><th>CPT</th><th>Aşama</th><th class="dw">Dwell</th><th class="dw">Adet</th></tr></thead><tbody></tbody></table>`;
+                // Batch work pool bloğu (Rodeo araması)
+                const bList = [...x.bq.keys()].sort((a, b) => nat(a, b));
+                if (VEH_BATCH_ON && bList.length) {
+                    const blk = document.createElement('div');
+                    blk.className = 'vbat';
+                    blk.innerHTML = `<div class="vbh">🔎 Batch work pool'ları (Rodeo) · ${bList.length} batch <span class="vsum"></span></div>`;
+                    for (const b of bList) {
+                        const row = document.createElement('div');
+                        row.className = 'vbr';
+                        blk.appendChild(row);
+                        if (!VB.els.has(b)) VB.els.set(b, []);
+                        VB.els.get(b).push({ el: row, inVeh: x.bq.get(b) });
+                        allBatches.add(b);
+                    }
+                    const bo = { sumEl: blk.querySelector('.vsum'), mxEl: card.querySelector('.vmxw'), localMax: x.dMax, batches: bList };
+                    VB.blocks.push(bo);
+                    card.insertBefore(blk, card.querySelector('table'));
+                }
+                const tbody = card.querySelector('tbody');
+                x.conts.sort((a, b) => (a.cptTs === b.cptTs ? 0 : a.cptTs < b.cptTs ? -1 : 1) || nat(a.cont, b.cont));
+                for (const c of x.conts) {
+                    const tr = document.createElement('tr');
+                    // Karışık CPT'li araçta EN ERKEN CPT'nin satırları kırmızı
+                    const early = mix && c.cptRaw === x.mainRaw;
+                    if (early) { tr.className = 'vx'; tr.title = 'Araçtaki en erken CPT'; }
+                    tr.innerHTML = `<td class="tote"></td><td class="${early ? 'cpx' : ''}"></td><td class="st"></td><td class="dw"></td><td class="dw"></td>`;
+                    tr.cells[0].textContent = c.cont;
+                    if (bIds.length > 1 && c.batches.size) {
+                        const sm = document.createElement('small');
+                        sm.textContent = 'Batch ' + [...c.batches].join(', ');
+                        tr.cells[0].appendChild(sm);
+                    }
+                    tr.cells[0].title = `${c.ships.size} shipment${c.ships.size ? ':\n' + [...c.ships].slice(0, 30).join('\n') : ''}`;
+                    tr.cells[1].textContent = c.cptRaw ? fmtCpt(c.cptRaw) : '-';
+                    tr.cells[1].title = c.cptRaw || '';
+                    tr.cells[2].innerHTML = [...c.pools].map(p => { const [bg, fg] = poolColor(p); return `<span class="chip" style="background:${bg};color:${fg}">${esc(shortPool(p))}</span>`; }).join(' ');
+                    tr.cells[3].textContent = c.dMax != null ? fmtMin(c.dMax) : '-';
+                    tr.cells[3].title = 'Konteynerdeki en uzun dwell';
+                    tr.cells[4].textContent = String(c.qty);
+                    tbody.appendChild(tr);
+                }
+                const rem = card.querySelector('.crem');
+                const cptDate = x.mainRaw ? parseLocal(x.mainRaw) : null;
+                if (cptDate) setRem(rem, cptDate);
+                card.querySelector('.ccnt').textContent = `${x.qty} ürün · ${x.ships.size} shipment`;
+                const hay = [x.v.name, ...x.v.ids, ...x.conts.map(c => c.cont), ...x.ships, ...x.bq.keys()].join(' ').toLowerCase();
+                vehList.push({ el: card, hay, rem, cptDate, cptTs: x.mainTs, ctimeEl: card.querySelector('.ctime') });
+                cardEls.push(card);
+            }
+            const sec = document.createElement('div');
+            sec.className = 'sec';
+            const head = document.createElement('div');
+            head.className = 'sh';
+            head.style.background = s.pops ? '#7c2d12' : '#334155';
+            head.innerHTML = s.pops
+                ? `<b>🧺 rePOPS araçları</b><span>${s.list.length} araç · ${secQty} ürün · CPT'ye göre sıralı</span>`
+                : `<b>🕒 CPT ${esc(s.raw ? fmtCpt(s.raw) : '-')}</b><span>${s.list.length} araç · ${secQty} ürün</span>`;
+            {
+                const right = document.createElement('span');
+                right.className = 'shr';
+                right.appendChild(head.lastElementChild);
+                const secB = [];
+                s.list.forEach(x => x.bq.forEach((_, b) => secB.push(b)));
+                if (VEH_BATCH_ON && secB.length) right.appendChild(vbButton(secB, s.pops ? "rePOPS araçlarındaki batch'leri Rodeo'da yeniden ara" : `Sadece CPT ${s.raw ? fmtCpt(s.raw) : '-'} araçlarındaki batch'leri Rodeo'da yeniden ara`));
+                head.appendChild(right);
+            }
+            const grid = document.createElement('div');
+            grid.className = 'grid';
+            cardEls.forEach(c => grid.appendChild(c));
+            sec.appendChild(head);
+            sec.appendChild(grid);
+            wrap.appendChild(sec);
+            vehSecs.push({ el: sec, cards: cardEls });
+        }
+        // Önce önbellekten çiz, sonra eksik / eski olanları arka planda ara
+        for (const b of VB.els.keys()) vbPaint(b);
+        vbRequest([...allBatches], false);
+        vbProgress();
+    }
+
     function makeCmp(key) {
         const byDwell = (a, b) => (a.dwellMin === b.dwellMin ? 0 : a.dwellMin < b.dwellMin ? -1 : 1);
         if (key === 'dwellDesc') return (a, b) => -byDwell(a, b);
@@ -3294,6 +3799,7 @@
         for (const g of groupList) setRem(g.rem, g.cptDate);
         for (const g of remList) setRem(g.rem, g.cptDate);
         for (const g of locList) if (g.cptDate) setRem(g.rem, g.cptDate);
+        for (const g of vehList) if (g.cptDate) setRem(g.rem, g.cptDate);
     }
 
     // EN YAKIN CPT: kartlar, şeritler ve lokasyon kartlarındaki tote CPT'leri arasında en erken olanlar kırmızı işaretlenir.
@@ -3303,6 +3809,7 @@
         for (const s of stripList) if (s.cptTs < min) min = s.cptTs;
         for (const g of groupList) if (g.ts < min) min = g.ts;
         for (const r of rows) if (r.cptTs < min) min = r.cptTs;
+        for (const g of vehList) if (g.cptTs < min) min = g.cptTs;
         const setNear = (el, near) => {
             if (!el) return;
             el.classList.toggle('near', near);
@@ -3313,6 +3820,7 @@
         bufList.forEach(g => on(g.ctimeEl, g.cptTs));
         stripList.forEach(s => on(s.cpEl, s.cptTs));
         groupList.forEach(g => on(g.ctimeEl, g.ts));
+        vehList.forEach(g => on(g.ctimeEl, g.cptTs));
         if (overlay) overlay.querySelectorAll('.tcpt').forEach(el => on(el, Number(el.dataset.ts)));
         if (overlay) overlay.querySelectorAll('#' + ID + '-strips .cpt[data-ts]').forEach(el => el.dataset.ts && on(el, Number(el.dataset.ts)));
     }
@@ -3363,6 +3871,7 @@
         wrap.textContent = '';
         wrap.appendChild(makeAreaTitle('🕒 CPT KARTLARI'));
         for (const g of groupByPp(cptCards)) wrap.appendChild(makeSection('cpt', g.pp, g.cards));
+        buildVehCards();
         buildLocCards();
         markNearestCpt();
         applyFilters();
@@ -3390,6 +3899,7 @@
         const showStrip = !viewKey || viewKey === 'run' || viewKey === 'strip';
         const showCpt = !viewKey || viewKey === 'cpt';
         const showLoc = !viewKey || viewKey === 'loc';
+        const showVeh = !viewKey || viewKey === 'veh';
         const areaBsum = overlay.querySelector(`#${ID}-bsum`);
         const areaBufs = overlay.querySelector(`#${ID}-bufs`);
         const areaStrips = overlay.querySelector(`#${ID}-strips`);
@@ -3400,6 +3910,10 @@
         if (areaStrips) areaStrips.style.display = showStrip ? '' : 'none';
         if (areaCards) areaCards.style.display = showCpt ? '' : 'none';
         if (areaLocs) areaLocs.style.display = showLoc ? '' : 'none';
+        const areaVehs = overlay.querySelector(`#${ID}-vehs`);
+        if (areaVehs) areaVehs.style.display = showVeh ? '' : 'none';
+        for (const g of vehList) g.el.style.display = !q || g.hay.includes(q) ? '' : 'none';
+        for (const sec of vehSecs) sec.el.style.display = sec.cards.some(c => c.style.display !== 'none') ? '' : 'none';
 
         const wch = k => { const e = overlay.querySelector(`#${ID}-wf-${k}`); return !!(e && e.checked); };
         const wNo = wch('nopk'), wS = wch('sif'), wA = wch('ata');
@@ -3488,6 +4002,7 @@
             (pend ? `<span>${pend} aranıyor</span>` : '') +
             (realBufs.length && bufRemainOk ? `<span class="g">${realBufs.filter(g => g.status === 'done' || g.status === 'ready').length}/${realBufs.length} buffer toplandı</span><span class="g">${realBufs.filter(g => g.status === 'ready').length} hazır</span>` : '') +
             (bufList.some(g => g.nobuf) ? `<span title="Buffer'ı olmayan PPMultiNonSort batch kartı">${bufList.filter(g => g.nobuf).length} buffer'sız batch</span>` : '') +
+            (vehList.length ? `<span style="background:#475569" title="Araç kartı (Outer Scannable ID araç olanlar)">🚚 ${vehList.length} araç</span>` : '') +
             (stripList.length ? `<span style="background:#7c3aed" title="Toplaması devam eden batch (kalan ürün şeridi)">📋 ${stripList.length} batch toplanıyor</span>` : '') +
             (bufList.some(g => g.hot) ? `<span style="background:#7c3aed;font-weight:700" title="Active/Ready listesinde olmayan, NYP ürünü hotpick'lenmiş buffer kartı">🔥 ${bufList.filter(g => g.hot).length} hotpick</span>` : '') +
             (wv.sif ? `<span style="background:#d71920;font-weight:700" title="SIFIRLA uyarısı olan kart">${wv.sif} SIFIRLA</span>` : '') +
