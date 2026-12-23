@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC Eligibility - Picker Atama Editörü
 // @namespace    local.fceligibility.editor
-// @version      7.54
+// @version      7.61
 // @description  Pick Editor sayfası + Rodeo mevcut iş kat kırılımı + workforce kat atama kırılımı + "Atamayı dağıt" + karşılaştırmalı (mevcut / değişiklik sonrası) matris + Picking Console üzerinden picker'lara mesaj gönderme (CUSTOMER / FRACS / TRANSFER / OTHER path'leri ve cluster'lar işaretlenebilir)
 // @match        https://fc-eligibility-website.eu.aftx.amazonoperations.app/*
 // @match        https://rodeo.eu.aftx.amazonoperations.app/*/ExSD*
@@ -34,6 +34,117 @@
      Workforce Dashboard / Auto Dwelling gibi Rodeo'nun KENDİ sayfasından okumak için: Pick Editor arka planda bir
      Rodeo ExSD sekmesi açar, bu script o sekmede PickingNotYetPicked ItemList'i aynı siteden (fetch) tüm sayfalarıyla
      okur, sonucu Tampermonkey deposuna yazar; Pick Editor alır ve sekmeyi kapatır. İstek yoksa Rodeo'ya hiç dokunmaz. */
+  /* v7.55: Batch Dwell (Buffer Tracking gibi): batch'in bütün aşamalarındaki (toplanmamış, toplanmış, rebin, sort, pack…) ürünlerin
+     en uzun dwell'i. Ana veri beklemeden, arkadan okunur. */
+  function bdwPps() { return ['PPMultiSmallMPPB', 'PPMultiNonSort', 'PPHOV', 'PPHOVLarge', 'PPGiftWrap', 'PPGiftWrapSingles']; }
+  function bdwMin(t) {
+    const v = String(t || '');
+    if (!/\d\s*[dhms]/i.test(v)) { const n = parseFloat(v.replace(',', '.')); return Number.isFinite(n) ? n : null; }
+    let m, tot = 0; const re = /(\d+(?:[.,]\d+)?)\s*([dhms])/gi;
+    while ((m = re.exec(v))) { const x = parseFloat(m[1].replace(',', '.')), u = m[2].toLowerCase(); tot += u === 'd' ? x * 1440 : u === 'h' ? x * 60 : u === 'm' ? x : x / 60; }
+    return tot;
+  }
+  // v7.57: Rodeo, Buffer Tracking'deki gibi okunur: ExSD "Total" tablosundaki aşama satırlarının kendi ItemList linkleri
+  //        (process path filtresi eklenerek), .result-table başlığı / satır hücreleri, "Next" linki ile sayfalama.
+  function bdwSources(doc, base, origin, fc) {
+    const clean = v => String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
+    const first = tr => (tr.cells && tr.cells[0] ? clean(tr.cells[0].textContent) : '');
+    const live = doc === document;
+    const hidden = el => { try { for (let n = el; n && n !== document.body; n = n.parentElement) if (getComputedStyle(n).display === 'none') return true; } catch (e) {} return false; };
+    let found = {};
+    for (const tbl of (doc ? doc.querySelectorAll('table') : [])) {
+      const trs = [...tbl.rows], fd = trs.findIndex(tr => /^(\([A-Z]\)\s*)?Planned Subtotal$/i.test(first(tr)));
+      if (fd < 0) continue;
+      const f = {};
+      for (const tr of trs.slice(fd + 1)) {
+        const name = first(tr).replace(/^\([A-Z]\)\s*/, '');
+        if (name === 'Total') break;
+        if (!name || /subtotal/i.test(name) || f[name] || (live && hidden(tr))) continue;
+        const a = tr.cells[1] && tr.cells[1].querySelector('a[href]');
+        if (a) f[name] = new URL(a.getAttribute('href'), base).href;
+      }
+      if (Object.keys(f).length) { found = f; break; }
+    }
+    // v7.59: RebinBuffered ve PickingPicked ExSD'de görünmese de HER ZAMAN okunur; diğer aşamalar ExSD'de varsa eklenir.
+    //        Önce Pick Editor'ın toplanmamış işi okuduğu adres biçimi (Pick Batch ID + Dwell sütunları geliyor), olmazsa ExSD linki.
+    const names = Object.keys(found), want = ['RebinBuffered', 'PickingPicked'];
+    names.filter(k => /^(Sorted|Packing|Scanned|ProblemSolving|ProcessPartial)/i.test(k) && !want.includes(k)).forEach(k => want.push(k));
+    const withPP = url => { try { const u = new URL(url); u.searchParams.delete('ProcessPath'); bdwPps().forEach(x => u.searchParams.append('ProcessPath', x)); if (!u.searchParams.has('_ProcessPath')) u.searchParams.set('_ProcessPath', 'on'); return u.href; } catch (e) { return url; } };
+    return want.map(pool => {
+      const urls = [bdwUrl(origin, fc, pool)];
+      if (found[pool]) urls.push(withPP(found[pool]));
+      return { pool, urls };
+    });
+  }
+  function bdwUrl(origin, fc, pool) {
+    const d = new URL(`${origin}/${encodeURIComponent(fc)}/ItemList`);
+    d.searchParams.set('WorkPool', pool);
+    bdwPps().forEach(pp => d.searchParams.append('ProcessPath', pp)); d.searchParams.set('_ProcessPath', 'on');
+    const now = Date.now();
+    d.searchParams.set('ExSDRange.RangeStartMillis', String(now - 7 * 864e5));
+    d.searchParams.set('ExSDRange.RangeEndMillis', String(now + 14 * 864e5));
+    return d.href;
+  }
+  // dönüş: okunan satır sayısı; -1 tablo yok, -2 Pick Batch ID / Dwell sütunu yok
+  function bdwScrape(doc, map, bmap) {
+    const clean = v => String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
+    const table = doc.querySelector('.result-table');
+    const hr = table && table.querySelector('thead tr');
+    if (!hr) return -1;
+    const h = [...hr.children].map(c => clean(c.textContent));
+    const iB = h.findIndex(x => /pick batch/i.test(x)), iD = h.findIndex(x => /dwell/i.test(x)), iP = h.findIndex(x => /process path/i.test(x)), iO = h.findIndex(x => /outer scannable/i.test(x));
+    if (iB < 0 || iD < 0) return -2;
+    const pps = bdwPps().map(x => x.toLowerCase());
+    let n = 0;
+    for (const tr of table.querySelectorAll('tbody tr')) {
+      if (tr.children.length < h.length) continue;
+      const get = i => (tr.children[i] ? clean(tr.children[i].textContent) : '');
+      if (iP >= 0) { const pp = get(iP).replace(/\s+/g, '').toLowerCase(); if (pp && !pps.includes(pp)) continue; }
+      const b = get(iB); if (!b || b === '-') continue;
+      if (bmap && iO >= 0) { const o = get(iO); if (/^cvBUFFER/i.test(o)) { const a = bmap[b] || (bmap[b] = []); if (!a.includes(o)) a.push(o); } }   // v7.60
+      const m = bdwMin(get(iD)); if (m == null || !Number.isFinite(m)) continue;
+      n++;
+      if (map[b] == null || m > map[b]) map[b] = m;
+    }
+    return n;
+  }
+  function bdwNext(doc, url) {
+    const a = [...doc.querySelectorAll('a[href]')].find(x => /Next/i.test(x.textContent) && !/next\s*day/i.test(x.textContent));
+    const href = a && a.getAttribute('href');
+    return href && !/^(#|javascript:)/i.test(href) ? new URL(href, url).href : null;
+  }
+  // okuma + özet (sorun olursa ekranda nedeni görünsün)
+  // v7.58: aşamalar aynı anda okunur (RebinBuffered önce), her sayfadan sonra ara sonuç verilir (onPart)
+  async function bdwRun(sources, getDoc, onPart) {
+    const map = {}, diag = [], buf = {};
+    const srcs = sources.slice().sort((a, b) => (/^Rebin/i.test(b.pool) ? 1 : 0) - (/^Rebin/i.test(a.pool) ? 1 : 0));
+    const part = () => { if (onPart) try { onPart(map, diag, buf); } catch (e) {} };
+    await Promise.all(srcs.map(async src => {
+      const d = { pool: src.pool, pages: 0, rows: 0, note: '', done: false };
+      diag.push(d);
+      const urls = src.urls || [src.url];
+      for (let ui = 0; ui < urls.length; ui++) {
+        d.note = ''; let firstBad = false;
+        try {
+          let cur = urls[ui]; const seen = new Set(); let pg = 0;
+          while (cur && pg < 300 && !seen.has(cur)) {
+            seen.add(cur); pg++; d.pages++;
+            const doc = await getDoc(cur);
+            const n = bdwScrape(doc, map, buf);
+            if (n === -1) { if (pg === 1) { d.note = 'tablo yok'; firstBad = true; } break; }
+            if (n === -2) { d.note = 'Pick Batch ID / Dwell Time sütunu yok'; firstBad = pg === 1; break; }
+            d.rows += n;
+            part();
+            cur = bdwNext(doc, cur);
+          }
+        } catch (e) { d.note = (e && e.message) || 'hata'; firstBad = true; }
+        if (!firstBad) break;   // bu adres çalıştı; çalışmadıysa sıradaki adres (ExSD linki) denenir
+      }
+      d.done = true; part();
+    }));
+    return { map, diag, buf };
+  }
+
   function rodeoWorker() {
     const REQ = 'fe-rodeo-req', RES = 'fe-rodeo-res';
     const parse = v => { try { return JSON.parse(v) || {}; } catch (e) { return {}; } };
@@ -161,6 +272,12 @@
         if (pps.length && !rows.length && !stat.skipped && !stat.other) diag = await readAll(directUrl(false));
         if (diag) diag.otherNames = stat.otherNames;
         put({ state: 'done', rows, pages, skipped: stat.skipped, other: stat.other, diag });
+        // v7.55: Batch Dwell için diğer aşamalar (Pick Editor beklemez; sonuç ayrı anahtardan gider)
+        let bd = { map: {}, diag: [] };
+        let lastW = 0;
+        const wr = (map, diag, buf, fin) => GM_setValue('fe-rodeo-bdw', JSON.stringify({ id: req.id, ok: true, fin: !!fin, map, diag, buf, t: Date.now() }));
+        try { bd = await bdwRun(bdwSources(document, location.href, location.origin, fc), fetchDoc, (map, diag, buf) => { if (Date.now() - lastW > 2500) { lastW = Date.now(); wr(map, diag, buf, false); } }); } catch (e) {}
+        wr(bd.map, bd.diag, bd.buf || {}, true);
       } catch (e) {
         put({ state: 'error', err: (e && e.message) || String(e) });
       } finally {
@@ -956,7 +1073,7 @@
     return (z === 'D' || z === 'E' || z === 'M') ? 'P' + n + z : z + '-' + n;
   }
 
-  const wf = { hovH: null, buf: {}, bufSt: '', pph: {}, heads: {}, floor: {}, ns: {}, res: {}, loaded: false, fetching: false, allRows: [], cpts: [], sel: Object.fromEntries(PATHS.map(p => [p, new Set()])), meta: null, unk: null };
+  const wf = { bufR: {}, bdw: {}, bdwSt: '', hovH: null, buf: {}, bufSt: '', pph: {}, heads: {}, floor: {}, ns: {}, res: {}, loaded: false, fetching: false, allRows: [], cpts: [], sel: Object.fromEntries(PATHS.map(p => [p, new Set()])), meta: null, unk: null };
   let wfEl, wfStEl, wfREl, wfSetEl, wfTblEl, wfCptEl;
 
   const r1 = x => Math.round(x * 10) / 10;
@@ -1313,9 +1430,10 @@
     if (!url) url = `${RODEO_ORIGIN}/${encodeURIComponent(fc)}/ExSD?yAxis=WORK_POOL&zAxis=PROCESS_PATH&shipmentTypes=ALL&exSDRange.quickRange=ALL`;
     url = url.split('#')[0] + '#fe-worker';
     GM_setValue('fe-rodeo-res', '{}');
+    GM_setValue('fe-rodeo-bdw', '{}');
     setReq();
     const open = active => GM_openInTab(url, { active, insert: true, setParent: true });
-    let tab = open(false), fg = false, started = false, lastMsg = '';
+    let tab = open(false), fg = false, started = false, lastMsg = '', keepTab = false;
     let deadline = Date.now() + TAB_BG_WAIT;
     wfStEl.textContent = 'Rodeo arka plan sekmesinde açılıyor…';
     try {
@@ -1324,6 +1442,7 @@
         const r = parse(GM_getValue('fe-rodeo-res', '{}'));
         if (r.id === id) {
           if (!started) { started = true; deadline = Date.now() + TAB_RUN_WAIT; }
+          if (r.state === 'done') { keepTab = true; bdwWatch(id, tab); }
           if (r.state === 'done') return { rows: (r.rows || []).map(x => Object.assign({}, x, { cpt: x.cpt == null ? NaN : x.cpt })), pages: r.pages || 0, skipped: r.skipped || 0, other: r.other || 0, diag: r.diag || null };
           if (r.state === 'error') throw new Error(r.err || 'Rodeo sekmesinde hata');
           if (r.msg && r.msg !== lastMsg) { lastMsg = r.msg; wfStEl.textContent = r.msg; }
@@ -1343,8 +1462,37 @@
     } finally {
       const cur = parse(GM_getValue('fe-rodeo-req', '{}'));
       if (cur.id === id) GM_setValue('fe-rodeo-req', JSON.stringify({ id, state: 'done' }));
-      try { if (tab && !tab.closed) tab.close(); } catch (e) {}
+      if (!keepTab) { try { if (tab && !tab.closed) tab.close(); } catch (e) {} }
     }
+  }
+  // v7.55: Batch Dwell sonucu Rodeo sekmesinden ayrıca gelir (en fazla 5 dk); gelince tablo güncellenir, sekme kapanır
+  function bdwWatch(id, tab) {
+    wf.bdwSt = 'loading'; try { renderBatchPane(); } catch (e) {}
+    const t0 = Date.now(); let seenT = 0;
+    const iv = setInterval(() => {
+      let r = {}; try { r = JSON.parse(GM_getValue('fe-rodeo-bdw', '{}')) || {}; } catch (e) {}
+      const fin = st0 => { clearInterval(iv); wf.bdwSt = st0; try { if (tab && !tab.closed) tab.close(); } catch (e) {} renderBatchPane(); };
+      if (r.id === id && r.t !== seenT) {
+        seenT = r.t; wf.bdw = r.map || {}; wf.bdwDiag = r.diag || []; wf.bufR = r.buf || {};
+        if (r.fin) { fin('ok'); return; }
+        renderBatchPane();
+      }
+      if (Date.now() - t0 > 1200000) fin(Object.keys(wf.bdw || {}).length ? 'ok' : 'err');
+    }, 1500);
+  }
+  // Dış istek yolu: arkadan oku
+  async function fetchBdwGm() {
+    wf.bdwSt = 'loading'; renderBatchPane();
+    let bd = { map: {}, diag: [] };
+    try {
+      let exDoc = null, exUrl = '';
+      try { const sv = JSON.parse(GM_getValue('fe-exsd-url', 'null')); if (sv && sv.fc === wh().toUpperCase() && sv.u) exUrl = sv.u; } catch (e) {}
+      if (!exUrl) exUrl = `${RODEO_ORIGIN}/${encodeURIComponent(wh())}/ExSD?yAxis=WORK_POOL&zAxis=PROCESS_PATH&shipmentTypes=ALL&exSDRange.quickRange=ALL`;
+      try { exDoc = (await fetchDoc(exUrl)).doc; } catch (e) {}
+      let lastR = 0;
+      bd = await bdwRun(bdwSources(exDoc, exUrl, RODEO_ORIGIN, wh()), async u => (await fetchDoc(u)).doc, (map, diag, buf) => { if (Date.now() - lastR > 2000) { lastR = Date.now(); wf.bdw = map; wf.bdwDiag = diag; wf.bufR = buf; renderBatchPane(); } });
+    } catch (e) {}
+    wf.bdw = bd.map; wf.bdwDiag = bd.diag; wf.bufR = bd.buf || {}; wf.bdwSt = 'ok'; renderBatchPane();
   }
 
 
@@ -1374,6 +1522,7 @@
       diags.forEach(d => console.warn('[Pick Editor] Rodeo tanı:', d[0], d[1]));
       const rows = res.rows, pages = res.pages, stat = { skipped: res.skipped, other: res.other };
       wf.allRows = rows;
+      if (src !== 'Rodeo sekmesi' && rows.length) fetchBdwGm();   // v7.55: Batch Dwell arkadan
       const m = new Map();
       rows.forEach(x => {
         if (!Number.isFinite(x.cpt)) return;
@@ -1853,7 +2002,7 @@
     });
   }
   let btSort = (() => { try { const v = JSON.parse(localStorage.getItem('fe-btsort') || 'null'); if (v && v.key && (v.dir === 1 || v.dir === -1)) return v; } catch (e) {} return { key: 'cpt', dir: 1 }; })();
-  const btDescFirst = k => k === 'tot' || k === 'dw' || k.startsWith('z:');
+  const btDescFirst = k => k === 'tot' || k === 'dw' || k === 'bdw' || k.startsWith('z:');
   const fmtDw = m => {
     if (m == null || !Number.isFinite(m)) return '–';
     m = Math.round(m);
@@ -1874,6 +2023,7 @@
       e.zones[z] = (e.zones[z] || 0) + r.qty; e.total += r.qty;
       if (Number.isFinite(r.cpt) && r.cpt < e.cpt) e.cpt = r.cpt;
       if (r.dw != null && Number.isFinite(r.dw) && (e.dw == null || r.dw > e.dw)) e.dw = r.dw;
+      e.bdw = Math.max(e.dw == null ? -1 : e.dw, (wf.bdw && wf.bdw[b] != null) ? wf.bdw[b] : -1); if (e.bdw < 0) e.bdw = null;   // v7.55: bütün aşamalar
       if (r.dem) e.dems.add(String(r.dem).trim());
     });
     // In Scanner: batch -> picker'lar
@@ -1884,12 +2034,14 @@
       const list = [];
       m.forEach(e => {
         const k = normB(e.id), a = bti.map.get(k);
-        if (bti.ok === 2 && !a && (BT_HOT_ALWAYS.includes(pp) || bti.pps.has(pp.toLowerCase()))) { hot++; return; }   // Active / Ready listesinde yok: hotpick (Buffer Tracking'deki gibi gösterilmez)
         const pk = new Set();
         if (a && a.picker) pk.add(a.picker);
         (iscB.get(k) || []).forEach(l => pk.add(l));
         e.dems.forEach(d => { const l = isc.byDem && isc.byDem[d]; if (l) pk.add(l.toLowerCase()); });
-        list.push(Object.assign(e, { state: a ? a.state : '', pickers: Array.from(pk) }));
+        // v7.60: Active / Ready listesinde olmayan (ve pickerı olmayan) batch = hotpick; tabloda 🔥 Hotpick olarak gösterilir
+        const isHot = bti.ok === 2 && !a && !pk.size && (BT_HOT_ALWAYS.includes(pp) || bti.pps.has(pp.toLowerCase()));
+        if (isHot) hot++;
+        list.push(Object.assign(e, { state: a ? a.state : '', hot: isHot, pickers: Array.from(pk) }));
       });
       out.push({ pp, list });
     });
@@ -1990,39 +2142,46 @@
     const extra = new Set(); groups.forEach(g => g.list.forEach(e => Object.keys(e.zones).forEach(z => { if (!FLOORS.includes(z)) extra.add(z); })));
     const cols = FLOORS.concat(Array.from(extra).sort());
     const th = (k, l, cls) => `<th class="sth${cls ? ' ' + cls : ''}${sk === k ? ' on' : ''}" data-bk="${esc(k)}" title="Sıralamak için tıkla">${esc(l)}${sk === k ? (dir > 0 ? ' ▲' : ' ▼') : ''}</th>`;
-    const val = e => sk === 'batch' ? e.id : sk === 'cpt' ? e.cpt : sk === 'status' ? (e.state || '') : sk === 'picker' ? e.pickers.slice().sort().join(', ') : sk === 'tot' ? e.total : sk === 'dw' ? (e.dw == null ? -1 : e.dw) : (e.zones[sk.slice(2)] || 0);
+    const val = e => sk === 'batch' ? e.id : sk === 'cpt' ? e.cpt : sk === 'status' ? (e.hot ? 'hotpick' : (e.state || '')) : sk === 'picker' ? e.pickers.slice().sort().join(', ') : sk === 'tot' ? e.total : sk === 'dw' ? (e.dw == null ? -1 : e.dw) : sk === 'bdw' ? (e.bdw == null ? -1 : e.bdw) : (e.zones[sk.slice(2)] || 0);
     const cmp = (a, b) => { const x = val(a), y = val(b); const c = typeof x === 'number' && typeof y === 'number' ? (x === y ? 0 : x < y ? -1 : 1) : natCmp(String(x), String(y)); return c ? c * dir : (b.total - a.total) || natCmp(a.id, b.id); };
     const dwCls = m => m == null ? '' : m >= 120 ? ' r' : m >= 60 ? ' y' : '';
     let h = '<div class="fe-wt">KALAN BATCH\'LER · process path bazında</div>';
     const info = [];
     if (bti.loading && !bti.t) info.push('Batch durumu (Picking Console) alınıyor…');
     else if (bti.ok < 2) info.push(`⚠ Batch durumu tam alınamadı${bti.err ? ' (' + esc(bti.err) + ')' : ''}: Status / Picker eksik olabilir, hotpick ayrımı yapılmadı.`);
-    if (hot) info.push(`🔥 ${hot} hotpick batch (Active / Ready listesinde yok) tabloda gösterilmiyor.`);
+    if (wf.bdwSt === 'loading') { const dg = wf.bdwDiag || []; info.push(`Batch Dwell için toplanmış / diğer aşamalar Rodeo\'dan okunuyor…${dg.length ? ' ' + dg.map(d => `${d.pool} ${d.pages} sayfa${d.done ? ' ✓' : ''}${d.note ? ' (' + d.note + ')' : ''}`).join(' · ') : ''}`); }
+    else if (wf.bdwSt === 'err') info.push('⚠ Batch Dwell için diğer aşamalar okunamadı (Rodeo sekmesinden sonuç gelmedi): değerler sadece toplanmamış ürünlere göre.');
+    else if (wf.bdwSt === 'ok') {
+      const dg = wf.bdwDiag || [], bad = dg.filter(d => d.note), nb = Object.keys(wf.bdw || {}).length;
+      const txt = dg.map(d => `${d.pool} ${d.pages} sayfa / ${d.rows} satır${d.note ? ' (' + d.note + ')' : ''}`).join(' · ');
+      info.push(`${bad.length || !nb ? '⚠ ' : ''}Batch Dwell okuması: ${txt || 'okunacak aşama bulunamadı'} → ${nb} batch.`);
+    }
     if (wf.bufSt === 'loading') info.push('Buffer bilgisi (Flow Sortation Dashboard) okunuyor…');
     else if (wf.bufSt === 'err') info.push('⚠ Buffer bilgisi Flow Sortation Dashboard\'dan alınamadı (o sitede oturum açık olmalı): hepsi Any Buffer görünüyor.');
     if (info.length) h += `<div class="fe-note">${info.join(' ')}</div>`;
     groups.forEach(g => {
       const list = g.list.slice().sort(cmp);
-      const units = list.reduce((a, e) => a + e.total, 0), pv = list.filter(e => e.pickers.length).length;
-      h += `<div class="fe-btg"><div class="fe-btgh"><b>${esc(g.pp.replace(/^PP/, ''))}</b> · ${list.length} batch · ${fmtN(units)} ürün · <span class="v">${pv} picker var</span> · <span class="y">${list.length - pv} picker yok</span></div>`;
+      const units = list.reduce((a, e) => a + e.total, 0), pv = list.filter(e => e.pickers.length).length, hv = list.filter(e => e.hot).length;
+      h += `<div class="fe-btg"><div class="fe-btgh"><b>${esc(g.pp.replace(/^PP/, ''))}</b> · ${list.length} batch · ${fmtN(units)} ürün · <span class="v">${pv} picker var</span> · <span class="y">${list.length - pv - hv} picker yok</span>${hv ? ` · <span class="hp">🔥 ${hv} hotpick</span>` : ''}</div>`;
       if (!list.length) { h += '<div class="fe-empty">Kalan batch yok.</div></div>'; return; }
-      h += `<div class="fe-btbox"><table class="fe-bt"><thead><tr>${th('batch', 'Batch ID', 'l')}${th('cpt', 'CPT')}${th('status', 'Status')}${th('picker', 'Picker')}${cols.map(z => th('z:' + z, z)).join('')}${th('tot', 'TOPLAM', 'tot')}${th('dw', 'Max Pick Dwell')}</tr></thead><tbody>`;
+      h += `<div class="fe-btbox"><table class="fe-bt"><thead><tr>${th('batch', 'Batch ID', 'l')}${th('cpt', 'CPT')}${th('status', 'Status')}${th('picker', 'Picker')}${cols.map(z => th('z:' + z, z)).join('')}${th('tot', 'TOPLAM', 'tot')}${th('dw', 'Max Pick Dwell')}${th('bdw', 'Batch Dwell')}</tr></thead><tbody>`;
       list.forEach(e => {
         const ur = isUrgCpt(e.cpt);
         const bk = e.pp + '|' + e.id, open = btBar.has(bk);
-        const bf = (wf.buf && wf.buf[e.id]) || [];
-        const bfH = wf.bufSt === 'loading' && !bf.length ? '<span class="bbuf ld">buffer…</span>' : bf.length ? `<span class="bbuf" title="Flow Sortation Dashboard'daki buffer">${esc(bf.join(', '))}</span>` : '<span class="bbuf any" title="Flow Sortation Dashboard\'da bu batch için buffer atanmamış">Any Buffer</span>';
+        const bf = Array.from(new Set([].concat((wf.bufR && wf.bufR[e.id]) || [], (wf.buf && wf.buf[e.id]) || [])));
+        const bfPend = wf.bufSt === 'loading' || wf.bdwSt === 'loading';
+        const bfH = bfPend && !bf.length ? '<span class="bbuf ld">buffer…</span>' : bf.length ? `<span class="bbuf" title="Buffer (RebinBuffered Outer Scannable ID / Flow Sortation Dashboard)">${esc(bf.join(', '))}</span>` : '<span class="bbuf any" title="RebinBuffered\'da ve Flow Sortation Dashboard\'da bu batch için buffer yok">Any Buffer</span>';
         h += `<tr${open ? ' class="bcopen"' : ''}><td class="l b bcid" data-bbar="${esc(bk)}" title="Tıkla: barkodu göster / gizle">${esc(e.id)} ${bfH}</td>`
           + `<td class="cp${ur ? ' urg' : ''}"${ur ? ` title="CPT'ye ${URG_H} saat ya da daha az kaldı"` : ''}>${Number.isFinite(e.cpt) ? (ur ? '⏰ ' : '') + esc(cptLabel(e.cpt)) : '–'}</td>`
-          + `<td>${e.state ? `<span class="bst ${e.state === 'Active' ? 'act' : 'rdy'}">${esc(e.state)}</span>` : '<span class="z">—</span>'}</td>`
-          + `<td>${e.pickers.length ? `<span class="bpk">👤 ${e.pickers.map(esc).join(', ')}</span>` : btPendHtml(e)}</td>`
+          + `<td>${e.hot ? '<span class="bst hot" title="Active / Ready listesinde yok">🔥 Hotpick</span>' : e.state ? `<span class="bst ${e.state === 'Active' ? 'act' : 'rdy'}">${esc(e.state)}</span>` : '<span class="z">—</span>'}</td>`
+          + `<td>${e.pickers.length ? `<span class="bpk">👤 ${e.pickers.map(esc).join(', ')}</span>` : e.hot ? '<span class="z">—</span>' : btPendHtml(e)}</td>`
           + cols.map(z => { const v = e.zones[z] || 0; return `<td class="${v ? 'nz' : 'z'}">${v ? fmtN(v) : 0}</td>`; }).join('')
-          + `<td class="tot">${fmtN(e.total)}</td><td><span class="bdw${dwCls(e.dw)}">${esc(fmtDw(e.dw))}</span></td></tr>`;
-        if (open) { let bc; try { bc = barcodeSvg(String(e.id)); } catch (er) { bc = `<span class="z">Barkod oluşturulamadı: ${esc(er.message)}</span>`; } h += `<tr class="bcrow"><td colspan="${cols.length + 6}"><div class="bcbox"><span class="bcl">Pick Batch ID</span>${bc}</div></td></tr>`; }
+          + `<td class="tot">${fmtN(e.total)}</td><td><span class="bdw${dwCls(e.dw)}">${esc(fmtDw(e.dw))}</span></td><td>${`<span class="bdw${dwCls(e.bdw)}${wf.bdwSt === 'loading' ? ' ldv' : ''}" title="${wf.bdwSt === 'loading' ? 'Diğer aşamalar hâlâ okunuyor: şimdilik bulunan en uzun dwell' : 'Batch\'in bütün ürünlerindeki (toplanmış dahil) en uzun dwell'}">${esc(fmtDw(e.bdw))}${wf.bdwSt === 'loading' ? ' …' : ''}</span>`}</td></tr>`;
+        if (open) { let bc; try { bc = barcodeSvg(String(e.id)); } catch (er) { bc = `<span class="z">Barkod oluşturulamadı: ${esc(er.message)}</span>`; } h += `<tr class="bcrow"><td colspan="${cols.length + 7}"><div class="bcbox"><span class="bcl">Pick Batch ID</span>${bc}</div></td></tr>`; }
       });
       h += '</tbody></table></div></div>';
     });
-    h += '<div class="fe-note">PickingNotYetPicked\'teki MultiSmallMPPB, MultiNonSort, HOV, HOV Large, GiftWrap ve GiftWrapSingles batch\'leri (CPT filtresinden bağımsız). Status / Picker: Picking Console (batch-info + In Scanner). Buffer: Flow Sortation Dashboard (Batch Buffer Assignments), atanmamışsa Any Buffer. Max Pick Dwell: batch\'in toplanmamış (PickingNotYetPicked) ürünlerindeki en uzun dwell (1 saat ↑ sarı, 2 saat ↑ kırmızı). Sütun başlığına tıklayınca sıralanır.</div>';
+    h += '<div class="fe-note">PickingNotYetPicked\'teki MultiSmallMPPB, MultiNonSort, HOV, HOV Large, GiftWrap ve GiftWrapSingles batch\'leri (CPT filtresinden bağımsız). Status / Picker: Picking Console (batch-info + In Scanner). Buffer: Buffer Tracking gibi RebinBuffered\'daki Outer Scannable ID (cvBUFFER…), ayrıca Flow Sortation Dashboard; ikisinde de yoksa Any Buffer. Hotpick: Active / Ready listesinde olmayan, pickerı olmayan batch. Max Pick Dwell: batch\'in toplanmamış (PickingNotYetPicked) ürünlerindeki en uzun dwell. Batch Dwell: Buffer Tracking gibi batch\'in bütün ürünlerindeki (toplanmış, rebin, sort, pack… dahil) en uzun dwell (1 saat ↑ sarı, 2 saat ↑ kırmızı). Sütun başlığına tıklayınca sıralanır.</div>';
     const sc = box.closest('.fe-panes'), top = sc ? sc.scrollTop : 0;
     box.innerHTML = h;
     // v7.52: path başlığı ve sütun başlığı birlikte üstte kalır: sütun başlığı, path başlığının hemen altına yapışır
@@ -3053,6 +3212,8 @@ ${GROUP_KEYS.map(k => `#fe-wrap.hide-${k} .gr-${k}{display:none}`).join('\n')}
 .fe-bt .bst{display:inline-block;padding:0 8px;border-radius:999px;font-size:11px;font-weight:700;line-height:18px}
 .fe-bt .bst.act{background:#dcfce7;color:#166534;border:1px solid #86efac}
 .fe-bt .bst.rdy{background:#dbeafe;color:#1e40af;border:1px solid #93c5fd}
+.fe-bt .bst.hot{background:#f3e8ff;color:#6b21a8;border:1px solid #d8b4fe}
+.fe-btgh .hp{color:#7c3aed;font-weight:700}
 .fe-bt .bpk{display:inline-block;padding:0 8px;border-radius:999px;font-size:11px;font-weight:700;line-height:18px;background:#e0f2fe;color:#075985;border:1px solid #7dd3fc}
 .fe-bt .bpk.none{background:#fff;color:#64748b;border-color:var(--c-line);font-weight:600}
 #fe-wf .fe-bt button.bpk{padding:0 8px;border-radius:999px;font-size:11px;line-height:18px;cursor:pointer;font-family:inherit;background:#fff;color:#64748b;border:1px dashed #94a3b8;font-weight:600}
@@ -3083,6 +3244,8 @@ ${GROUP_KEYS.map(k => `#fe-wrap.hide-${k} .gr-${k}{display:none}`).join('\n')}
 .fe-bt .bdw{display:inline-block;padding:0 8px;border-radius:999px;font-size:11px;font-weight:700;line-height:18px;background:#f1f5f9;color:#334155}
 .fe-bt .bdw.y{background:#fef3c7;color:#92400e}
 .fe-bt .bdw.r{background:#fee2e2;color:#b91c1c}
+.fe-bt .bdw.ld{background:#fff;color:#94a3b8;border:1px dashed #cbd5e1}
+.fe-bt .bdw.ldv{outline:1px dashed #94a3b8;outline-offset:-1px}
 .fe-st{border-collapse:collapse}
 .fe-st th,.fe-st td{border:1px solid var(--c-line2);padding:3px 5px;text-align:center;font-size:12px}
 .fe-st thead th{background:var(--c-head);white-space:nowrap;font-size:11px;color:#334155}
@@ -3390,7 +3553,19 @@ ${GROUP_KEYS.map(k => `#fe-wrap.hide-${k} .gr-${k}{display:none}`).join('\n')}
       if (Object.values(st).some(s => diffN(pickerDiff(s))) && !confirm('Kaydedilmemiş değişiklikler silinecek. Devam?')) return;
       PATHS.forEach(p => { wf.heads[p] = null; }); wf.hovH = null; // v6.9: girilen personel sayıları Yenile'de sıfırlanır (hafızada tutulmaz)
       page.querySelectorAll('#fe-hcbar input.hcap').forEach(i => { i.value = ''; });
-      if (wf.loaded) wfCompute(); else paintHc();
+      // v7.61: ⟳ = sayfa ilk açılmış gibi: eski veriler ekrandan kalkar, saat sayaçları "—" olur, her şey yeniden yüklenir
+      elAt = 0;
+      wf.at = 0; wf.loaded = false; wf.allRows = []; wf.cpts = []; wf.res = {}; wf.meta = null;
+      wf.bdw = {}; wf.bdwDiag = []; wf.bufR = {}; wf.buf = {}; wf.bdwSt = ''; wf.bufSt = '';
+      try { wfAggregate([]); } catch (er) {}
+      Object.assign(isc, { map: {}, ns: {}, all: {}, byDem: {}, t: 0, err: '' });
+      Object.assign(pw, { map: {}, t: 0, err: '' });
+      bti.map = new Map(); bti.t = 0; bti.ok = 0; bti.err = '';
+      try { wfStEl.textContent = 'Rodeo\'dan yeniden çekiliyor…'; wfStEl.className = ''; } catch (er) {}
+      try { wfRender(); } catch (er) {}
+      try { wfRenderCpt(); } catch (er) {}
+      try { renderBatchPane(); } catch (er) {}
+      paintHc(); paintAge();
       loadAll(); wfFetch(); loadInScanner(); loadBatchInfo(); loadBufferInfo(); loadWorkforce();
     };
     page.querySelector('#fe-q').oninput = e => { filter = e.target.value; renderTable(); };
