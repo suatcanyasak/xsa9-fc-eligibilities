@@ -1,12 +1,13 @@
 // ==UserScript==
 // @name         FC Eligibility - Picker Atama Editörü
 // @namespace    local.fceligibility.editor
-// @version      7.52
+// @version      7.54
 // @description  Pick Editor sayfası + Rodeo mevcut iş kat kırılımı + workforce kat atama kırılımı + "Atamayı dağıt" + karşılaştırmalı (mevcut / değişiklik sonrası) matris + Picking Console üzerinden picker'lara mesaj gönderme (CUSTOMER / FRACS / TRANSFER / OTHER path'leri ve cluster'lar işaretlenebilir)
 // @match        https://fc-eligibility-website.eu.aftx.amazonoperations.app/*
 // @match        https://rodeo.eu.aftx.amazonoperations.app/*/ExSD*
 // @connect      rodeo.eu.aftx.amazonoperations.app
 // @connect      picking-console.eu.aftx.amazonoperations.app
+// @connect      flow-sortation-dashboard.eu.aftx.amazonoperations.app
 // @run-at       document-start
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
@@ -33,34 +34,6 @@
      Workforce Dashboard / Auto Dwelling gibi Rodeo'nun KENDİ sayfasından okumak için: Pick Editor arka planda bir
      Rodeo ExSD sekmesi açar, bu script o sekmede PickingNotYetPicked ItemList'i aynı siteden (fetch) tüm sayfalarıyla
      okur, sonucu Tampermonkey deposuna yazar; Pick Editor alır ve sekmeyi kapatır. İstek yoksa Rodeo'ya hiç dokunmaz. */
-  /* v7.49: Buffer bilgisi (Buffer Tracking gibi): RebinBuffered ItemList'te Outer Scannable ID = buffer adı (cvBUFFER…) */
-  function rebinUrlOf(origin, fc) {
-    const d = new URL(`${origin}/${encodeURIComponent(fc)}/ItemList`);
-    d.searchParams.set('WorkPool', 'RebinBuffered');
-    ['PPMultiSmallMPPB', 'PPMultiNonSort', 'PPHOV', 'PPHOVLarge', 'PPGiftWrap', 'PPGiftWrapSingles'].forEach(pp => d.searchParams.append('ProcessPath', pp)); d.searchParams.set('_ProcessPath', 'on');
-    const now = Date.now();
-    d.searchParams.set('ExSDRange.RangeStartMillis', String(now - 7 * 864e5));
-    d.searchParams.set('ExSDRange.RangeEndMillis', String(now + 14 * 864e5));
-    return d.href;
-  }
-  // map: batch -> [buffer adları]; dönüş: false = tablo / gerekli sütun yok
-  function scrapeRebin(doc, map) {
-    const txt = el => (el ? el.textContent : '').replace(/\s+/g, ' ').trim();
-    const ts = Array.from(doc.querySelectorAll('table'));
-    const t = ts.find(x => /Scannable ID|Pick Batch/.test(Array.from(x.querySelectorAll('th, thead td')).map(txt).join('|'))) || doc.querySelector('.result-table');
-    if (!t) return false;
-    const h = Array.from(t.querySelectorAll('th, thead td')).map(txt);
-    const iB = h.findIndex(x => /pick\s*batch/i.test(x)), iO = h.findIndex(x => /outer\s*scannable/i.test(x));
-    if (iB < 0 || iO < 0) return false;
-    Array.from(t.querySelectorAll('tbody tr, tr:not(:first-child)')).forEach(tr => {
-      const tds = Array.from(tr.querySelectorAll('td')); if (!tds.length) return;
-      const b = txt(tds[iB]), o = txt(tds[iO]);
-      if (!b || b === '-' || !/^cvBUFFER/i.test(o)) return;
-      const a = map[b] || (map[b] = []); if (!a.includes(o)) a.push(o);
-    });
-    return true;
-  }
-
   function rodeoWorker() {
     const REQ = 'fe-rodeo-req', RES = 'fe-rodeo-res';
     const parse = v => { try { return JSON.parse(v) || {}; } catch (e) { return {}; } };
@@ -188,19 +161,6 @@
         if (pps.length && !rows.length && !stat.skipped && !stat.other) diag = await readAll(directUrl(false));
         if (diag) diag.otherNames = stat.otherNames;
         put({ state: 'done', rows, pages, skipped: stat.skipped, other: stat.other, diag });
-        // v7.49: buffer bilgisi — ana veri gönderildi, Pick Editor beklemeden çalışır; bu sonuç ayrıca gelir
-        const buf = {}; let bufOk = true;
-        try {
-          let cur = rebinUrlOf(location.origin, fc), pg = 0; const seen = new Set();
-          while (cur && pg < 100 && !seen.has(cur)) {
-            seen.add(cur); pg++;
-            const doc = await fetchDoc(cur);
-            if (!scrapeRebin(doc, buf)) { if (pg === 1) bufOk = false; break; }
-            const nb = nextLink(doc); if (!nb) break;
-            cur = new URL(nb.getAttribute('href'), cur).href;
-          }
-        } catch (e) { bufOk = false; }
-        GM_setValue('fe-rodeo-buf', JSON.stringify({ id: req.id, ok: bufOk, map: buf, t: Date.now() }));
       } catch (e) {
         put({ state: 'error', err: (e && e.message) || String(e) });
       } finally {
@@ -1353,10 +1313,9 @@
     if (!url) url = `${RODEO_ORIGIN}/${encodeURIComponent(fc)}/ExSD?yAxis=WORK_POOL&zAxis=PROCESS_PATH&shipmentTypes=ALL&exSDRange.quickRange=ALL`;
     url = url.split('#')[0] + '#fe-worker';
     GM_setValue('fe-rodeo-res', '{}');
-    GM_setValue('fe-rodeo-buf', '{}');
     setReq();
     const open = active => GM_openInTab(url, { active, insert: true, setParent: true });
-    let tab = open(false), fg = false, started = false, lastMsg = '', keepTab = false;
+    let tab = open(false), fg = false, started = false, lastMsg = '';
     let deadline = Date.now() + TAB_BG_WAIT;
     wfStEl.textContent = 'Rodeo arka plan sekmesinde açılıyor…';
     try {
@@ -1365,7 +1324,6 @@
         const r = parse(GM_getValue('fe-rodeo-res', '{}'));
         if (r.id === id) {
           if (!started) { started = true; deadline = Date.now() + TAB_RUN_WAIT; }
-          if (r.state === 'done') { keepTab = true; bufWatch(id, tab); }
           if (r.state === 'done') return { rows: (r.rows || []).map(x => Object.assign({}, x, { cpt: x.cpt == null ? NaN : x.cpt })), pages: r.pages || 0, skipped: r.skipped || 0, other: r.other || 0, diag: r.diag || null };
           if (r.state === 'error') throw new Error(r.err || 'Rodeo sekmesinde hata');
           if (r.msg && r.msg !== lastMsg) { lastMsg = r.msg; wfStEl.textContent = r.msg; }
@@ -1385,35 +1343,10 @@
     } finally {
       const cur = parse(GM_getValue('fe-rodeo-req', '{}'));
       if (cur.id === id) GM_setValue('fe-rodeo-req', JSON.stringify({ id, state: 'done' }));
-      if (!keepTab) { try { if (tab && !tab.closed) tab.close(); } catch (e) {} }
+      try { if (tab && !tab.closed) tab.close(); } catch (e) {}
     }
   }
-  // v7.49: buffer sonucu (RebinBuffered) Rodeo sekmesinden ayrıca gelir; gelince Batch ID tablosu güncellenir, sekme kapanır
-  function bufWatch(id, tab) {
-    wf.bufSt = 'loading'; const t0 = Date.now();
-    const iv = setInterval(() => {
-      let r = {}; try { r = JSON.parse(GM_getValue('fe-rodeo-buf', '{}')) || {}; } catch (e) {}
-      const fin = st0 => { clearInterval(iv); wf.bufSt = st0; try { if (tab && !tab.closed) tab.close(); } catch (e) {} renderBatchPane(); };
-      if (r.id === id) { wf.buf = r.map || {}; fin(r.ok ? 'ok' : 'err'); }
-      else if (Date.now() - t0 > 120000) fin('err');
-    }, 1000);
-  }
-  // Dış istek yolu: arka planda oku
-  async function fetchBufGm() {
-    wf.bufSt = 'loading'; renderBatchPane();
-    const buf = {}; let ok = true;
-    try {
-      let cur = rebinUrlOf(RODEO_ORIGIN, wh()), pg = 0; const seen = new Set();
-      while (cur && pg < 100 && !seen.has(cur)) {
-        seen.add(cur); pg++;
-        const r = await fetchDoc(cur);
-        if (!scrapeRebin(r.doc, buf)) { if (pg === 1) ok = false; break; }
-        const nb = findNextLink(r.doc); if (!nb) break;
-        cur = new URL(nb.getAttribute('href'), r.base).href;
-      }
-    } catch (e) { ok = false; }
-    wf.buf = buf; wf.bufSt = ok ? 'ok' : 'err'; renderBatchPane();
-  }
+
 
   const MODE_KEY = 'fe-rodeo-mode';
   async function wfFetch() {
@@ -1441,7 +1374,6 @@
       diags.forEach(d => console.warn('[Pick Editor] Rodeo tanı:', d[0], d[1]));
       const rows = res.rows, pages = res.pages, stat = { skipped: res.skipped, other: res.other };
       wf.allRows = rows;
-      if (src !== 'Rodeo sekmesi' && rows.length) fetchBufGm();   // v7.49: buffer bilgisi arka planda
       const m = new Map();
       rows.forEach(x => {
         if (!Number.isFinite(x.cpt)) return;
@@ -1894,6 +1826,32 @@
       renderBatchPane();
     });
   }
+  // v7.54: batch -> buffer: Flow Sortation Dashboard (Batch Buffer Assignments) — tek istek, oturum o sitedeki girişinle
+  const FSD_ORIGIN = 'https://flow-sortation-dashboard.eu.aftx.amazonoperations.app';
+  function loadBufferInfo() {
+    if (wf.bufSt === 'loading' || typeof GM_xmlhttpRequest !== 'function') return;
+    wf.bufSt = 'loading'; renderBatchPane();
+    GM_xmlhttpRequest({
+      method: 'GET', url: `${FSD_ORIGIN}/${encodeURIComponent(wh())}/batch-buffer/current-status`,
+      timeout: 30000, withCredentials: true, headers: { Accept: 'application/json' },
+      onload: r => {
+        const map = {}; let ok = false;
+        try {
+          if (r.status < 200 || r.status >= 300) throw new Error('HTTP ' + r.status);
+          const j = JSON.parse(r.responseText || '{}');
+          (Array.isArray(j.batchSummaries) ? j.batchSummaries : []).forEach(x => {
+            const b = String(x.batchID || '').trim(), o = String(x.bufferScannableID || '').trim();
+            if (!b || !o) return;
+            const a = map[b] || (map[b] = []); if (!a.includes(o)) a.push(o);
+          });
+          ok = Array.isArray(j.batchSummaries);
+        } catch (e) { console.warn('[Pick Editor] Flow Sortation Dashboard okunamadı', e); }
+        wf.buf = map; wf.bufSt = ok ? 'ok' : 'err'; renderBatchPane();
+      },
+      onerror: () => { wf.bufSt = 'err'; renderBatchPane(); },
+      ontimeout: () => { wf.bufSt = 'err'; renderBatchPane(); }
+    });
+  }
   let btSort = (() => { try { const v = JSON.parse(localStorage.getItem('fe-btsort') || 'null'); if (v && v.key && (v.dir === 1 || v.dir === -1)) return v; } catch (e) {} return { key: 'cpt', dir: 1 }; })();
   const btDescFirst = k => k === 'tot' || k === 'dw' || k.startsWith('z:');
   const fmtDw = m => {
@@ -2040,8 +1998,8 @@
     if (bti.loading && !bti.t) info.push('Batch durumu (Picking Console) alınıyor…');
     else if (bti.ok < 2) info.push(`⚠ Batch durumu tam alınamadı${bti.err ? ' (' + esc(bti.err) + ')' : ''}: Status / Picker eksik olabilir, hotpick ayrımı yapılmadı.`);
     if (hot) info.push(`🔥 ${hot} hotpick batch (Active / Ready listesinde yok) tabloda gösterilmiyor.`);
-    if (wf.bufSt === 'loading') info.push('Buffer bilgisi (RebinBuffered) okunuyor…');
-    else if (wf.bufSt === 'err') info.push('⚠ Buffer bilgisi okunamadı (RebinBuffered\'da "Pick Batch ID" ve "Outer Scannable ID" sütunları açık olmalı): hepsi Any Buffer görünüyor.');
+    if (wf.bufSt === 'loading') info.push('Buffer bilgisi (Flow Sortation Dashboard) okunuyor…');
+    else if (wf.bufSt === 'err') info.push('⚠ Buffer bilgisi Flow Sortation Dashboard\'dan alınamadı (o sitede oturum açık olmalı): hepsi Any Buffer görünüyor.');
     if (info.length) h += `<div class="fe-note">${info.join(' ')}</div>`;
     groups.forEach(g => {
       const list = g.list.slice().sort(cmp);
@@ -2053,7 +2011,7 @@
         const ur = isUrgCpt(e.cpt);
         const bk = e.pp + '|' + e.id, open = btBar.has(bk);
         const bf = (wf.buf && wf.buf[e.id]) || [];
-        const bfH = wf.bufSt === 'loading' && !bf.length ? '<span class="bbuf ld">buffer…</span>' : bf.length ? `<span class="bbuf" title="RebinBuffered'daki buffer">${esc(bf.join(', '))}</span>` : '<span class="bbuf any" title="RebinBuffered\'da bu batch için buffer bulunamadı">Any Buffer</span>';
+        const bfH = wf.bufSt === 'loading' && !bf.length ? '<span class="bbuf ld">buffer…</span>' : bf.length ? `<span class="bbuf" title="Flow Sortation Dashboard'daki buffer">${esc(bf.join(', '))}</span>` : '<span class="bbuf any" title="Flow Sortation Dashboard\'da bu batch için buffer atanmamış">Any Buffer</span>';
         h += `<tr${open ? ' class="bcopen"' : ''}><td class="l b bcid" data-bbar="${esc(bk)}" title="Tıkla: barkodu göster / gizle">${esc(e.id)} ${bfH}</td>`
           + `<td class="cp${ur ? ' urg' : ''}"${ur ? ` title="CPT'ye ${URG_H} saat ya da daha az kaldı"` : ''}>${Number.isFinite(e.cpt) ? (ur ? '⏰ ' : '') + esc(cptLabel(e.cpt)) : '–'}</td>`
           + `<td>${e.state ? `<span class="bst ${e.state === 'Active' ? 'act' : 'rdy'}">${esc(e.state)}</span>` : '<span class="z">—</span>'}</td>`
@@ -2064,7 +2022,7 @@
       });
       h += '</tbody></table></div></div>';
     });
-    h += '<div class="fe-note">PickingNotYetPicked\'teki MultiSmallMPPB, MultiNonSort, HOV, HOV Large, GiftWrap ve GiftWrapSingles batch\'leri (CPT filtresinden bağımsız). Status / Picker: Picking Console (batch-info + In Scanner). Buffer: RebinBuffered\'daki cvBUFFER… adı, bulunamazsa Any Buffer. Max Pick Dwell: batch\'in toplanmamış (PickingNotYetPicked) ürünlerindeki en uzun dwell (1 saat ↑ sarı, 2 saat ↑ kırmızı). Sütun başlığına tıklayınca sıralanır.</div>';
+    h += '<div class="fe-note">PickingNotYetPicked\'teki MultiSmallMPPB, MultiNonSort, HOV, HOV Large, GiftWrap ve GiftWrapSingles batch\'leri (CPT filtresinden bağımsız). Status / Picker: Picking Console (batch-info + In Scanner). Buffer: Flow Sortation Dashboard (Batch Buffer Assignments), atanmamışsa Any Buffer. Max Pick Dwell: batch\'in toplanmamış (PickingNotYetPicked) ürünlerindeki en uzun dwell (1 saat ↑ sarı, 2 saat ↑ kırmızı). Sütun başlığına tıklayınca sıralanır.</div>';
     const sc = box.closest('.fe-panes'), top = sc ? sc.scrollTop : 0;
     box.innerHTML = h;
     // v7.52: path başlığı ve sütun başlığı birlikte üstte kalır: sütun başlığı, path başlığının hemen altına yapışır
@@ -2757,6 +2715,7 @@
     if (!wf.loaded && !wf.fetching) wfFetch();
     if (!isc.t) loadInScanner();
     if (!bti.t) loadBatchInfo();
+    if (!wf.bufSt) loadBufferInfo();
     if (!pw.t) loadWorkforce();
   }
   function closePage() { if (isOpen()) { page.classList.remove('open'); markActive(false); } }
@@ -3432,7 +3391,7 @@ ${GROUP_KEYS.map(k => `#fe-wrap.hide-${k} .gr-${k}{display:none}`).join('\n')}
       PATHS.forEach(p => { wf.heads[p] = null; }); wf.hovH = null; // v6.9: girilen personel sayıları Yenile'de sıfırlanır (hafızada tutulmaz)
       page.querySelectorAll('#fe-hcbar input.hcap').forEach(i => { i.value = ''; });
       if (wf.loaded) wfCompute(); else paintHc();
-      loadAll(); wfFetch(); loadInScanner(); loadBatchInfo(); loadWorkforce();
+      loadAll(); wfFetch(); loadInScanner(); loadBatchInfo(); loadBufferInfo(); loadWorkforce();
     };
     page.querySelector('#fe-q').oninput = e => { filter = e.target.value; renderTable(); };
     barEl.querySelector('#fe-save').onclick = save;
