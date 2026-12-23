@@ -1,0 +1,2773 @@
+// ==UserScript==
+// @name         Rodeo Pack Tracking [CPT + Araç + Lokasyon kartları]
+// @namespace    rodeo-pack-tracking
+// @version      1.3.0
+// @description  Rodeo'nun tüm sayfalarında sağ kenarda "Pack Tracking" sekmesi. Panel açılınca tarama otomatik başlar. 🕒 CPT kartları (PickingPicked tote'ları + Last Location), 🚚 Araç kartları (reSM / rePOPS / reLARGE / rsXSA90: CPT, konteynerler, dwell, arka planda Rodeo batch araması ile work pool dağılımı, DURUM: PROBLEM / MASADA / REBİNLENİYOR / HAZIR ve masada süresi), 📍 Lokasyon kartları (tote'lar kat / bölgeye göre). Buffer Tracking'den ayrıldı (v11.9.0 tabanlı). v1.1.0: Araç kartlarının üstünde CPT'ye göre DURUM özeti (PROBLEM / MASADA / REBİNLENİYOR / HAZIR): kutuya tıklayınca sadece o araçlar gösterilir, araç adına tıklayınca kartına gider. v1.2.0: Özet sırası PROBLEM / REBİNLENİYOR / HAZIR / MASADA, daha büyük yazı, ortalama masada ve ortalama hazır bekleme süresi; araç kartı başlığı sadeleştirildi (tekrar eden bilgiler kaldırıldı). v1.2.1: Ortalama masada / hazır bekleme süreleri CPT başına değil, tüm araçlar için tek değer (özet üst satırı). v1.3.0: Yeni ⏱ Dwell kartları (process path başına tek kart, tote'lar dwell'e göre uzundan kısaya); varsayılan sıralama dwell uzun → kısa; görünüm sırası Araç / CPT / Lokasyon / Dwell.
+// @author       Suat Can Yasak
+// @match        https://rodeo-dub.amazon.com/*
+// @match        https://rodeo-iad.amazon.com/*
+// @match        https://rodeo-nrt.amazon.com/*
+// @match        https://rodeo.eu.aftx.amazonoperations.app/*
+// @match        https://rodeo.na.aftx.amazonoperations.app/*
+// @match        https://rodeo.jp.aftx.amazonoperations.app/*
+// @grant        GM_xmlhttpRequest
+// @grant        GM_addStyle
+// @grant        GM_setValue
+// @grant        GM_getValue
+// @grant        GM_deleteValue
+// @grant        GM_listValues
+// @connect      qifcr.eu.aftx.amazonoperations.app
+// @connect      qifcr.na.aftx.amazonoperations.app
+// @connect      qifcr.jp.aftx.amazonoperations.app
+// @run-at       document-end
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    // ==============================================================
+    // AYARLAR
+    // ==============================================================
+    const ID = 'RodeoPackTrack';
+    const TOTE_RE = /^(tsXSA|pmP-)/i;    // lokasyonu aranacak tote ID'leri (tsXSA... ve pmP-1-M gibi pmP- önekliler)
+    const LOC_RE = /^P-\d+-/i;            // geçerli adres formatı (P-3-A201E274 gibi). Başka bir şey gösterilmez.
+    const CPT_BUFFER_MIN = 15;            // kalan süre CPT'den kaç dk önceye kadar hesaplanır
+    const URGENT_MIN = 30;                // kalan süre bu dk'nın altına inerse kırmızıya döner
+    // SADECE bu process path'lerin toteleri alınır ve aranır (aynı zamanda kart sırası). "PP" öneki, büyük/küçük harf fark etmez.
+    const PP_ORDER = ['ppmultismallmppb', 'ppmultinonsort', 'ppsingles', 'ppgiftwrap', 'ppgiftwrapsingles'];
+    const MAX_CONCURRENCY = 12;           // aynı anda en fazla tote sorgusu (hata olursa otomatik düşer, sonra tekrar artar)
+    const MIN_CONCURRENCY = 4;
+    const START_CONCURRENCY = 8;
+    const REQUEST_TIMEOUT = 15000;        // ms
+    const MAX_ATTEMPTS = 3;               // hata durumunda deneme sayısı
+    const DEBUG = false;                   // konsola ilk API yanıtını ve tote bilgilerini yazar
+    // Inventory history endpoint'i: POST /<FC>/results/<ENDPOINT>  (body: s=<tote>)
+    const ENDPOINT = '';
+    const ENDPOINT_CANDIDATES = ['inventory-history', 'inventoryhistory', 'inventory_history', 'inventory', 'history', 'inventoryHistory'];
+    const TTL_FOUND_MS = 10 * 60 * 1000;  // bulunan lokasyon cache süresi
+    const TTL_NF_MS = 2 * 60 * 1000;      // bulunamayanlar cache süresi
+    const MAX_PAGES = 60;                 // panel taramasında pool başına max sayfa
+    const SCAN_CONCURRENCY = 4;
+    const PAGE_SIZE = 200;                // Inventory History sayfa boyutu (inventory-history-more)
+    const MAX_MORE_PAGES = 40;            // bir tote için en fazla ek sayfa
+    const TAIL_FIRST = false;             // totalRecordCount gerçek toplam değil, bu yüzden kapalı
+    const PHASE_SKIP = true;              // Arama iki aşamalı (kaynak aşamasını atlayıp hedef aşamasına geç)
+    const SPECULATIVE = false;
+    const WINDOW_FIRST = true;            // önce son WINDOW_MINUTES[0] dakika, yoksa sonrakini, yoksa tüm 7 gün
+    const WINDOW_MINUTES = [240, 1440];
+    const DEST_ONLY = false;
+    const MORE_TIMEOUT = 45000;
+    const TAIL_BATCH = 3;
+    // ItemList URL'sine eklenen ProcessPath filtresi
+    const PP_NAMES = ['PPMultiSmallMPPB', 'PPMultiNonSort', 'PPSingles', 'PPGiftWrap', 'PPGiftWrapSingles'];
+    const BUFFER_RE = /^cvBUFFER/i;       // buffer'lar (cvBUFFERA35 ...) araç sayılmaz
+    const UI_THROTTLE_MS = 200;           // ekran güncelleme aralığı
+
+    // ARAÇ KARTLARI: Outer Scannable ID (yoksa Scannable ID) araç formatındaysa (reSM024, rePOPSW03, rsXSA9017 ...)
+    // araç -> CPT eşleşmesi gösterilir. Araç önekleri: reSM, rePOPS, reLARGE, rsXSA90
+    const VEH_ON = true;
+    const VEH_RE = /^(reSM|rePOPS|reLARGE|rsXSA90)/i;
+    // Araçtaki batch'ler Rodeo'da (Search?searchKey=<batch>) arka planda aranır, tüm work pool'ları listelenir
+    const VEH_BATCH_ON = true;
+    const VEH_BATCH_CONC = 3;              // aynı anda en fazla batch araması
+    const VEH_BATCH_TTL = 3 * 60 * 1000;   // sonuç bu süre boyunca yeniden aranmaz (yeni "Tara" her zaman yeniden arar)
+    // Aynı aracın farklı yazımları tek kartta birleştirilir: rsXSA9017 -> reSM017
+    const VEH_ALIAS = [[/^rsXSA9(\d{3})$/i, 'reSM$1']];
+    // Araç aranacak aşamalar (PickingPicked tote taramasında da araç satırları okunur)
+    const VEH_POOL_RE = /^(Sort|Rebin|Induct|Pack|Scan|ProblemSolving|ProcessPartial)/i;
+
+    // Lokasyon kartları HRV KURALI: P-1-A katında A215 ve üzeri adresler ayrı kart ("P-1-A · HRV").
+    const HRV_FLOOR = '1';
+    const HRV_LETTER = 'A';
+    const HRV_MIN_NUM = 215;
+
+    const clean = v => String(v ?? '').replace(/\s+/g, ' ').trim();
+    const txt = el => clean(el ? (el.innerText || el.textContent || '') : '');
+    const esc = v => String(v ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const fmtDur = ms => (ms < 60000 ? (ms / 1000).toFixed(1) + ' sn' : Math.floor(ms / 60000) + ' dk ' + Math.round((ms % 60000) / 1000) + ' sn');
+    // Dakika -> "1d 2h 5m" / "2h 5m" / "45m" (Rodeo dwell gösterimi ile aynı biçim)
+    function fmtMin(m) {
+        if (m == null || !Number.isFinite(m)) return '–';
+        m = Math.round(m);
+        const d = Math.floor(m / 1440), h = Math.floor((m % 1440) / 60), mm = m % 60;
+        if (!d && !h) return mm + 'm';
+        return [d && d + 'd', (d || h) && h + 'h', mm && mm + 'm'].filter(Boolean).join(' ');
+    }
+    // Pick Batch ID karşılaştırması için (boşluk/büyük-küçük harf farkını yok say)
+    const normB = s => clean(s).replace(/\s+/g, '').toLowerCase();
+
+    // ==============================================================
+    // Inventory History ayrıştırma
+    // ==============================================================
+    function historyTimestamp(value) {
+        const s = clean(value);
+        const m = s.match(/(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/);
+        if (m) return Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+        const parsed = Date.parse(s);
+        return Number.isNaN(parsed) ? null : parsed;
+    }
+
+    function extractRows(root) {
+        let trs = root.querySelectorAll('tbody tr');
+        if (!trs.length) trs = root.querySelectorAll('tr');
+        const out = [];
+        for (const row of trs) {
+            const c = row.querySelectorAll('td');
+            if (c.length < 11) continue;
+            out.push({ d: txt(c[0]), o: txt(c[9]), n: txt(c[10]), oo: txt(c[11]), no: txt(c[12]) });
+        }
+        return out;
+    }
+
+    // null = yanıtta tablo yok; [] = tablo var ama satır yok.
+    function parseHistoryRows(text) {
+        const doc = new DOMParser().parseFromString(text || '', 'text/html');
+        const table = doc.getElementById('table-inventory-history');
+        if (!table) return null;
+        return extractRows(table);
+    }
+
+    // inventory-history-more yanıtı: tablo, sadece <tr> parçaları veya JSON içinde HTML olabilir.
+    function parseRowsAny(text) {
+        const t = text || '';
+        let html = t;
+        try {
+            const j = JSON.parse(t);
+            const parts = [];
+            (function walk(v) {
+                if (typeof v === 'string') { if (/<tr[\s>]/i.test(v)) parts.push(v); }
+                else if (v && typeof v === 'object') Object.values(v).forEach(walk);
+            })(j);
+            html = parts.join('');
+        } catch (e) { /* HTML */ }
+        const src = /<table[\s>]/i.test(html) ? html : '<table><tbody>' + html + '</tbody></table>';
+        return extractRows(new DOMParser().parseFromString(src, 'text/html'));
+    }
+
+    const rowSig = r => [r.d, r.o, r.n, r.oo, r.no].join('|');
+
+    // Yanıtın içinden sonraki sayfa token'ını bul
+    function findToken(text) {
+        const t = text || '';
+        const isTok = s => typeof s === 'string' && s.includes('"request"') && s.includes('nextToken');
+        const tryDecode = v => {
+            if (isTok(v)) return v;
+            if (typeof v === 'string' && /^%7B/i.test(v)) { try { const d = decodeURIComponent(v); if (isTok(d)) return d; } catch (e) { /* */ } }
+            return null;
+        };
+        try {
+            const j = JSON.parse(t);
+            let found = null;
+            (function walk(v) {
+                if (found) return;
+                if (typeof v === 'string') { found = tryDecode(v); }
+                else if (v && typeof v === 'object') {
+                    if (v.request && v.request.nextToken !== undefined) { found = JSON.stringify(v); return; }
+                    Object.values(v).forEach(walk);
+                }
+            })(j);
+            if (found) return found;
+        } catch (e) { /* HTML */ }
+        const doc = new DOMParser().parseFromString(t, 'text/html');
+        for (const el of doc.querySelectorAll('*')) {
+            for (const a of el.attributes) { const f = tryDecode(a.value); if (f) return f; }
+        }
+        const m = t.match(/%7B%22request%22[A-Za-z0-9%._~\-]*/);
+        if (m) { const f = tryDecode(m[0]); if (f) return f; }
+        const m2 = t.match(/\{(?:&quot;|")request(?:&quot;|")[\s\S]*?totalRecordCount(?:&quot;|")\s*:\s*\d+\s*\}/);
+        if (m2) { const f = tryDecode(m2[0].replace(/&quot;/g, '"')); if (f) return f; }
+        return null;
+    }
+
+    function tokenHasNext(token) {
+        try {
+            const nt = JSON.parse(token).request.nextToken;
+            if (!nt) return false;
+            return (typeof nt === 'string' ? JSON.parse(nt) : nt).hasNext !== false;
+        } catch (e) { return true; }
+    }
+
+    // Yanıtta token bulunamazsa, sayfanın kendi token yapısını üret.
+    function buildToken(id, fetched, srcDone, winMin) {
+        const d = new Date(); d.setHours(0, 0, 0, 0);
+        const start = winMin ? Math.floor(Date.now() / 1000) - winMin * 60 : Math.floor(d.getTime() / 1000) - 6 * 86400;
+        const end = Date.now() / 1000;
+        return JSON.stringify({
+            request: {
+                warehouseId: fcName, searchString: id,
+                startSearchDateUtc: start, endSearchDateUtc: end,
+                nextToken: JSON.stringify({
+                    query: { containerScannableId: id, warehouseId: fcName, startRange: start, endRange: end },
+                    firstResult: fetched, hasNext: true, isSourceContainerSearchComplete: !!srcDone
+                })
+            },
+            totalRecordCount: fetched
+        });
+    }
+
+    // Satırlar arasından en yeni tarihli olanı seç (eşit tarihte API'de sonra geleni).
+    function newestRow(list) {
+        let best = null, bestTs = -Infinity;
+        for (const r of list) {
+            const ts = historyTimestamp(r.d);
+            if (best === null || (ts !== null && ts >= bestTs) || (ts === null && bestTs === -Infinity)) {
+                best = r;
+                bestTs = ts === null ? -Infinity : ts;
+            }
+        }
+        return best;
+    }
+
+    // Tote'un en son hareketi (Old Bin veya New Bin'de tote geçen en yeni satır) -> Old Bin
+    function matchHistory(rows, scanId) {
+        const toteRows = rows.filter(r => r.o.includes(scanId) || r.n.includes(scanId));
+        if (!toteRows.length) return { f: false, o: '', n: '' };
+        let best = newestRow(toteRows);
+        // En yeni satırın Old Bin'inde tote'un kendisi yazıyorsa adres yoktur: Old Bin'i tote olmayan en yeni satıra in.
+        // İstisna: New Bin'i SP... olan satır paket masası göstergesidir, aynen korunur.
+        if (best.o.includes(scanId) && !/^sp/i.test(clean(best.n))) {
+            const cands = toteRows.filter(r => clean(r.o) && !r.o.includes(scanId));
+            const withAddr = cands.filter(r => LOC_RE.test(clean(r.o)));
+            const pool = withAddr.length ? withAddr : cands;
+            if (pool.length) {
+                const fb = newestRow(pool);
+                if (DEBUG) console.log(`[${ID}] ${scanId}: en yeni satırın Old Bin'i tote (${best.d}); önceki adresli satıra inildi: ${fb.d}, Old Bin=${fb.o}`);
+                best = fb;
+            }
+        }
+        if (DEBUG) console.log(`[${ID}] ${scanId}: son hareket=${best.d}, Old Bin=${best.o}, New Bin=${best.n}`);
+        return { f: true, o: best.o, n: best.n, l: best.o, d: best.d };
+    }
+
+    if (window.top !== window.self) return;
+
+    // ==============================================================
+    // ORTAK SAĞ KENAR SEKME ŞERİDİ (DOCK)
+    // Tablolar / Buffer Tracking / Pick History / Shorts&Damages scriptlerinin hepsi aynı şeridi kullanır (hangisi önce yüklenirse kurar).
+    // Sıra: 0 Tablolar, 1 Buffer Tracking, 2 Pick History, 3 Shorts&Damages.
+    // ==============================================================
+    const DOCK_ID = 'aft-dock';
+    const DOCK_W = 36;
+    function ensureDock() {
+        if (!document.getElementById('aft-dock-style')) {
+            const st = document.createElement('style');
+            st.id = 'aft-dock-style';
+            st.textContent =
+                `#${DOCK_ID}{position:fixed;top:90px;right:0;width:${DOCK_W}px;z-index:1000010;display:flex;flex-direction:column;gap:6px;align-items:flex-end;margin:0;padding:0}` +
+                `#${DOCK_ID} .aft-tab{box-sizing:border-box;writing-mode:vertical-rl;text-orientation:mixed;width:${DOCK_W - 2}px;padding:14px 0;margin:0;` +
+                'border:1px solid #2b2b2b;border-right:0;border-radius:8px 0 0 8px;color:#000;font:700 13px Arial,sans-serif;letter-spacing:.3px;' +
+                'cursor:pointer;white-space:nowrap;background:#e6e6e6;box-shadow:-2px 2px 6px rgba(0,0,0,.25);transition:width .15s,filter .15s}' +
+                `#${DOCK_ID} .aft-tab:hover{filter:brightness(.92)}` +
+                `#${DOCK_ID} .aft-tab.active{width:${DOCK_W}px;box-shadow:-3px 2px 8px rgba(0,0,0,.45);border-width:2px;border-right:0;filter:brightness(.96)}`;
+            document.documentElement.appendChild(st);
+        }
+        let d = document.getElementById(DOCK_ID);
+        if (!d) {
+            d = document.createElement('div');
+            d.id = DOCK_ID;
+            document.body.appendChild(d);
+        }
+        return d;
+    }
+    // api = { open(), close(), isOpen() }. Dönüş: { closed() } (panel kendi kendine kapanınca çağrılır)
+    function dockRegister(id, label, order, color, api) {
+        const dock = ensureDock();
+        const tab = document.createElement('button');
+        tab.type = 'button';
+        tab.className = 'aft-tab';
+        tab.dataset.order = String(order);
+        tab.dataset.id = id;
+        tab.textContent = label;
+        tab.title = label;
+        tab.style.background = color;
+        const sync = () => {
+            tab.classList.toggle('active', dock.dataset.active === id);
+            if (dock.dataset.active !== id && api.isOpen()) api.close();
+        };
+        tab.addEventListener('click', () => {
+            dock.dataset.active = dock.dataset.active === id ? '' : id;
+            document.dispatchEvent(new Event('aft-dock-change'));
+            if (dock.dataset.active === id) api.open();
+        });
+        document.addEventListener('aft-dock-change', sync);
+        dock.appendChild(tab);
+        [...dock.children].sort((a, b) => (+a.dataset.order || 99) - (+b.dataset.order || 99)).forEach(c => dock.appendChild(c));
+        return {
+            closed() {
+                if (dock.dataset.active === id) {
+                    dock.dataset.active = '';
+                    document.dispatchEvent(new Event('aft-dock-change'));
+                }
+            }
+        };
+    }
+
+    // ==============================================================
+    // Rodeo sayfası
+    // ==============================================================
+    let region = '', region2 = '', fcName = '';
+
+    function parseRodeoUrl() {
+        let m = location.href.match(/https:\/\/rodeo-(.*?)\.amazon\.com\/(.*?)\/(.*?)(?:\?|$)/);
+        if (m) {
+            region = m[1]; fcName = m[2];
+            region2 = ({ dub: 'eu', iad: 'na', nrt: 'jp' })[region];
+        } else {
+            m = location.href.match(/https:\/\/rodeo\.(.*?)\.aftx\.amazonoperations\.app\/(.*?)\/(.*?)(?:\?|$)/);
+            if (!m) return false;
+            region2 = m[1]; fcName = m[2];
+            region = ({ eu: 'dub', na: 'iad', jp: 'nrt' })[region2];
+        }
+        // Rodeo'nun FC yolu içermeyen sayfalarında (ana sayfa vb.) çalışma
+        return !!region2 && /^[A-Za-z0-9]{3,6}$/.test(fcName || '');
+    }
+
+    const qifcrOrigin = () => `https://qifcr.${region2}.aftx.amazonoperations.app`;
+    const apiUrl = ep => `${qifcrOrigin()}/${encodeURIComponent(fcName)}/results/${ep}`;
+
+    function diagnostic(message, error = false) {
+        let box = document.getElementById(`${ID}-diag`);
+        if (!box) {
+            box = document.createElement('div');
+            box.id = `${ID}-diag`;
+            (document.body || document.documentElement).appendChild(box);
+        }
+        box.textContent = `Pack Tracking: ${message}`;
+        box.style.color = error ? '#b00000' : '#111';
+        console.log(`[${ID}] ${message}`);
+    }
+
+    const BASE_CSS = `
+        #${ID}-diag { position: fixed; bottom: 28px; right: 5px; z-index: 1000001; padding: 4px 7px; font: 11px Arial, sans-serif;
+            background: #fff; border: 1px solid #777; box-shadow: 0 2px 8px rgba(0,0,0,.25); max-width: 460px; }
+        .${ID}-cell { white-space: nowrap; padding: 0 4px !important; font-weight: 700; }
+        .${ID}-cell.ok { background: #d4edda; color: #155724; }
+        .${ID}-cell.pending { color: #777; font-style: italic; font-weight: 400; }
+        .${ID}-cell.nf { color: #94a3b8; font-weight: 400; }
+        .${ID}-cell.desk { background: #e0e7ff; color: #3730a3; }
+        .${ID}-sortable { cursor: pointer; }
+
+        /* SAĞDAN SOLA KAYAN PANEL: sağdaki sekme şeridi (${DOCK_W}px) açık kalır, panel geri kalan alanı tamamen kaplar */
+        #${ID}-overlay { position: fixed; top: 0; bottom: 0; left: 0; right: ${DOCK_W}px; z-index: 1000002; background: transparent; display: flex; align-items: stretch; justify-content: flex-end;
+            transform: translateX(calc(100% + ${DOCK_W}px)); visibility: hidden; pointer-events: none; transition: transform .28s ease, visibility 0s linear .28s; }
+        #${ID}-overlay.open { transform: none; visibility: visible; pointer-events: auto; transition: transform .28s ease, visibility 0s; }
+        #${ID}-modal { width: 100%; height: 100%; max-height: 100%; display: flex; flex-direction: column; background: #fff;
+            border-radius: 10px 0 0 10px; overflow: hidden; box-shadow: -8px 0 30px rgba(0,0,0,.4); font: 13px/1.35 "Segoe UI", Arial, sans-serif; color: #0f172a; }
+        #${ID}-head { display: flex; align-items: center; gap: 14px; padding: 10px 16px; background: #1e3a8a; color: #fff; font-size: 15px; }
+        #${ID}-head .sp { flex: 1; }
+        #${ID}-head button { border: 0; background: transparent; color: #fff; font-size: 24px; cursor: pointer; line-height: 1; }
+        #${ID}-sum.sumcard { display: flex; flex-wrap: wrap; gap: 5px; align-content: flex-start; flex: 0 0 300px; max-width: 300px; align-self: flex-start; background: #fff; border: 1px solid #cbd5e1; border-radius: 10px; padding: 8px 10px; box-shadow: 0 1px 3px rgba(0,0,0,.08); font-size: 12px; }
+        #${ID}-sum span { background: #e2e8f0; color: #1e293b; padding: 2px 8px; border-radius: 8px; white-space: nowrap; font-weight: 600; }
+        #${ID}-sum span.g { background: #16a34a; color: #fff; }
+        #${ID}-sum span.r { background: #64748b; color: #fff; }
+        #${ID}-sum span.a { background: #d97706; color: #fff; font-weight: 700; }
+        #${ID}-sum span[style] { color: #fff; }
+        #${ID}-timer { font-size: 12px; background: rgba(255,255,255,.16); padding: 2px 9px; border-radius: 10px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+        #${ID}-timer:empty { display: none; }
+        #${ID}-prog { height: 3px; background: #dbeafe; }
+        #${ID}-prog i { display: block; height: 100%; width: 0; background: #22c55e; transition: width .25s; }
+        #${ID}-bar { padding: 10px 16px; background: #f8fafc; border-bottom: 1px solid #e2e8f0; display: flex; flex-direction: column; gap: 8px; }
+        #${ID}-bar .row { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+        #${ID}-bar .row > b { color: #475569; font-size: 12px; min-width: 88px; }
+        #${ID}-bar input[type=text], #${ID}-bar select { padding: 5px 9px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; background: #fff; }
+        #${ID}-bar input[type=text] { width: 190px; }
+        #${ID}-bar select.prio { border-color: #f59e0b; background: #fffbeb; font-weight: 600; }
+        #${ID}-bar button { padding: 5px 13px; border: 1px solid #1e3a8a; background: #2563eb; color: #fff; border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 13px; }
+        #${ID}-bar button.alt { background: #fff; color: #1e3a8a; }
+        #${ID}-bar a[data-act] { color: #2563eb; cursor: pointer; font-size: 12px; text-decoration: underline; }
+        #${ID}-bar .chips { display: flex; flex-wrap: wrap; gap: 6px; flex: 1; }
+        #${ID}-bar .chips label, #${ID}-bar label.tog { background: #e2e8f0; padding: 3px 10px; border-radius: 14px; cursor: pointer; font-size: 12px; user-select: none; }
+        #${ID}-bar .chips label small { color: #64748b; margin-left: 3px; }
+        #${ID}-status { font-weight: 600; color: #b45309; font-size: 12px; }
+        #${ID}-body { overflow: auto; background: #f1f5f9; padding: 10px; flex: 1; min-height: 0; }
+        #${ID}-cards { display: block; }
+        #${ID}-cards .grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; align-items: start; }
+        @media (max-width: 1700px) { #${ID}-cards .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+        @media (max-width: 1250px) { #${ID}-cards .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+        @media (max-width: 800px) { #${ID}-cards .grid { grid-template-columns: repeat(1, minmax(0, 1fr)); } }
+        #${ID}-cards .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+        #${ID}-cards .ch { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 9px 12px; border-bottom: 1px solid #e2e8f0; }
+        #${ID}-cards .ch .ctime { font-weight: 800; font-size: 17px; color: #0f172a; }
+        #${ID}-cards .ch .ccnt { color: #334155; font-size: 15px; font-weight: 600; margin-left: auto; }
+        #${ID}-cards .ch .crem { flex-basis: 100%; font-weight: 700; font-size: 15px; color: #b45309; }
+        #${ID}-cards .ch .crem.urgent { color: #dc2626; }
+        #${ID}-cards table { width: 100%; border-collapse: collapse; }
+        #${ID}-cards th { background: #f8fafc; color: #475569; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; text-align: left; padding: 6px 10px; border-bottom: 2px solid #e2e8f0; }
+        #${ID}-cards td { padding: 6px 10px; font-size: 14px; border-bottom: 1px solid #e2e8f0; white-space: nowrap; vertical-align: middle; }
+        #${ID}-cards tr:hover td { background: #f8fafc; }
+        #${ID}-cards td.tote { font: 700 14px Consolas, "Courier New", monospace; }
+        #${ID}-cards td.dw { font-variant-numeric: tabular-nums; font-weight: 700; font-size: 14px; text-align: right; }
+        #${ID}-cards th.dw { text-align: right; }
+        #${ID}-cards .badge { display: inline-block; font: 800 16px Consolas, "Courier New", monospace; padding: 3px 9px; border-radius: 6px; letter-spacing: 0; }
+        #${ID}-cards .badge.ok { background: #d1fae5; color: #065f46; }
+        #${ID}-cards .badge.nf { color: #94a3b8; font-family: inherit; font-weight: 400; font-size: 15px; padding: 2px 4px; }
+        #${ID}-cards .badge.pending { background: #f1f5f9; color: #64748b; font-family: inherit; font-weight: 400; font-size: 14px; }
+        #${ID}-cards .badge.desk { background: #e0e7ff; color: #3730a3; }
+        #${ID}-cards .chip, #${ID}-body .chip { display: inline-block; padding: 3px 10px; border-radius: 10px; font-size: 13px; font-weight: 700; }
+        #${ID}-cards .chip.np { background: #ffedd5; color: #9a3412; }
+        #${ID}-cards .chip.dn { background: #dcfce7; color: #166534; }
+        #${ID}-cards .chip.mx { background: #fff; color: #9a3412; border: 2px solid #d97706; }
+        #${ID}-cards .at { font-weight: 800; font-size: 20px; letter-spacing: .03em; padding: 10px 16px; border-radius: 8px; margin-bottom: 12px; }
+        #${ID}-cards .sec { margin-bottom: 22px; }
+        #${ID}-cards .sec:last-child { margin-bottom: 0; }
+        #${ID}-cards .sh { display: flex; justify-content: space-between; align-items: center; padding: 8px 16px; border-radius: 8px; margin-bottom: 10px; font-size: 18px; color: #fff; }
+        #${ID}-cards .sh span { opacity: .95; font-size: 15px; }
+        #${ID}-cards tr.bh td { background: #e2e8f0; font-size: 14px; font-weight: 700; color: #334155; padding: 7px 12px; white-space: normal; }
+        #${ID}-cards tr.bh td.none, #${ID}-cards tr.bn td { color: #64748b; font-size: 14px; font-weight: 400; }
+        #${ID}-cards tr.nh td { background: #fff7ed; color: #9a3412; font-size: 13px; font-weight: 800; padding: 6px 12px; white-space: normal; border-top: 2px solid #fdba74; }
+        #${ID}-cards tr.ni td { background: #fffaf5; }
+        #${ID}-cards tr.ni:hover td { background: #ffedd5; }
+        #${ID}-cards tr.ni td.tote { font: 700 13px Consolas, "Courier New", monospace; }
+        #${ID}-cards tr.ns td { background: #f0fdf4; color: #14532d; font-size: 13px; padding-top: 4px; padding-bottom: 4px; }
+        #${ID}-cards tr.ns:hover td { background: #dcfce7; }
+        #${ID}-cards tr.ns td:first-child { padding-left: 26px; font: 600 12px Consolas, "Courier New", monospace; }
+        #${ID}-msg { padding: 14px 16px; color: #555; }
+        #${ID}-msg.err { color: #b00000; }
+        #${ID}-cards .pstat { padding: 9px 12px; font-weight: 800; font-size: 17px; letter-spacing: .02em; color: #fff; }
+        #${ID}-cards .pstat b { font-size: 24px; }
+        #${ID}-cards .pstat.done { background: #15803d; }
+        #${ID}-cards .pstat.run { background: #c2410c; }
+        #${ID}-cards .pstat.unk { background: #e2e8f0; color: #475569; font-weight: 700; font-size: 14px; }
+        #${ID}-cards tr.bh.done td { background: #dcfce7; color: #14532d; }
+        #${ID}-cards tr.bh.run td { background: #ffedd5; color: #7c2d12; }
+        #${ID}-cards .pstat.ready { background: #1d4ed8; }
+        #${ID}-cards tr.bh.ready td { background: #dbeafe; color: #1e3a8a; }
+        #${ID}-cards .pk.ready { background: #1d4ed8; }
+        #${ID}-cards .card.st-ready { border: 3px solid #1d4ed8; }
+        #${ID}-cards .pk { display: inline-block; padding: 2px 10px; border-radius: 10px; font-weight: 800; font-size: 14px; margin-left: 8px; color: #fff; }
+        #${ID}-cards .pk.done { background: #15803d; }
+        #${ID}-cards .pk.run { background: #c2410c; }
+        #${ID}-cards .card.st-done { border: 3px solid #15803d; }
+        #${ID}-cards .card.st-run { border: 3px solid #c2410c; }
+
+        /* SIĞMA DÜZELTMESİ: sabit sütun genişlikleri; hücreler gerekirse satır kırar */
+        #${ID}-cards table { table-layout: fixed; width: 100%; }
+        #${ID}-cards th:nth-child(1) { width: 28%; }
+        #${ID}-cards th:nth-child(2) { width: 28%; }
+        #${ID}-cards th:nth-child(3) { width: 28%; }
+        #${ID}-cards th:nth-child(4) { width: 16%; }
+        #${ID}-cards th { padding: 6px 6px; font-size: 11px; letter-spacing: .02em; white-space: normal; }
+        #${ID}-cards td { padding: 5px 6px; white-space: normal; overflow-wrap: anywhere; }
+        #${ID}-cards td.tote { font-size: 13px; }
+        #${ID}-cards tr.ni td.tote { font-size: 12.5px; }
+        #${ID}-cards td.dw { font-size: 13px; }
+        #${ID}-cards .badge { font-size: 14px; padding: 3px 6px; }
+        #${ID}-cards .badge.nf { font-size: 14px; }
+        #${ID}-cards td .chip { font-size: 12px; padding: 2px 8px; white-space: normal; }
+        #${ID}-cards tr.ns td:first-child { padding-left: 14px; font-size: 12px; }
+    `;
+    GM_addStyle(BASE_CSS);
+    GM_addStyle(BASE_CSS.split(`#${ID}-cards`).join(`#${ID}-locs`));
+    GM_addStyle(BASE_CSS.split(`#${ID}-cards`).join(`#${ID}-dwells`));
+    GM_addStyle(BASE_CSS.split(`#${ID}-cards`).join(`#${ID}-vehs`));
+    GM_addStyle(`
+        #${ID}-vehs { background: #f8fafc; border: 2px solid #475569; border-radius: 12px; padding: 12px; margin-bottom: 26px; }
+        #${ID}-vehs:empty { display: none; margin: 0; padding: 0; border: 0; }
+        #${ID}-vehs .at { background: #475569; color: #fff; }
+        #${ID}-vehs .card { border: 1px solid #94a3b8; }
+        #${ID}-vehs .card.mix { border: 3px solid #dc2626; }
+        #${ID}-vehs .ch .vid { font: 800 17px Consolas, "Courier New", monospace; background: #fff; color: #0f172a; padding: 2px 10px; border-radius: 8px; border: 2px solid #475569; }
+        #${ID}-vehs .ch .vsub { flex-basis: 100%; font: 600 11.5px Arial, sans-serif; color: #475569; }
+        #${ID}-vehs .chip.vmix { background: #dc2626; color: #fff; }
+        #${ID}-vehs .ch .ctime.near { background: #ef4444; color: #fff !important; padding: 0 8px; border-radius: 999px; font-size: 14px; }
+        #${ID}-vehs td.tote { font: 800 14px Consolas, "Courier New", monospace; color: #0f172a; background: #f8fafc; border-left: 5px solid #475569; }
+        #${ID}-vehs td.cpx { color: #b91c1c; font-weight: 800; }
+        #${ID}-vehs tr.vx td { background: #fef2f2; }
+        #${ID}-vehs th:nth-child(1) { width: 30%; }
+        #${ID}-vehs th:nth-child(2) { width: 22%; }
+        #${ID}-vehs th:nth-child(3) { width: 20%; }
+        #${ID}-vehs th:nth-child(4) { width: 16%; }
+        #${ID}-vehs th:nth-child(5) { width: 12%; }
+        #${ID}-vehs td.tote small { display: block; font: 600 10.5px Arial, sans-serif; color: #64748b; }
+        #${ID}-vehs .ch .vbch { background: #fff; color: #334155; border: 1px solid #94a3b8; font-family: Consolas, "Courier New", monospace; }
+        #${ID}-vehs .vbr .chip.mx { font-size: 11.5px; padding: 1px 8px; }
+        #${ID}-vehs .vbat { border-bottom: 1px solid #e2e8f0; background: #f8fafc; padding: 6px 10px 8px; }
+        #${ID}-vehs .vbh { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font: 800 12px "Segoe UI", Arial, sans-serif; color: #334155; margin-bottom: 4px; }
+        #${ID}-vehs .at { display: flex; align-items: center; gap: 10px; }
+        #${ID}-vehs .at .vsp { flex: 1; }
+        #${ID}-vehs .sh .shr { display: flex; align-items: center; gap: 14px; }
+        #${ID}-vehs .vrb { border: 2px solid #fff; background: #fff; color: #1e293b; border-radius: 8px; padding: 6px 16px;
+            font: 800 15px "Segoe UI", Arial, sans-serif; cursor: pointer; white-space: nowrap; box-shadow: 0 1px 4px rgba(0,0,0,.25); opacity: 1 !important; }
+        #${ID}-vehs .vrb:hover { background: #dbeafe; }
+        #${ID}-vehs .vrb:disabled { background: #e2e8f0; color: #475569; cursor: default; }
+        #${ID}-vehs .sh .vrb { font-size: 14px; padding: 4px 14px; }
+        #${ID}-vehs .vbh .vsum { font-weight: 700; }
+        #${ID}-vehs .vbh .vsum .y { color: #b91c1c; }
+        #${ID}-vehs .vbh .vsum .k { color: #92400e; }
+        #${ID}-vehs .vbh .vsum .v { color: #15803d; }
+        #${ID}-vehs .vbr { display: flex; flex-direction: column; gap: 4px; padding: 6px 0; border-top: 1px dashed #cbd5e1; font-size: 12px; }
+        #${ID}-vehs .vbr .vl1, #${ID}-vehs .vbr .vl2 { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+        #${ID}-vehs .vbr .kv { display: inline-flex; align-items: center; gap: 4px; background: #fff; border: 1px solid #e2e8f0; border-radius: 7px; padding: 1px 7px; font: 800 12px Arial, sans-serif; color: #0f172a; white-space: nowrap; }
+        #${ID}-vehs .vbr .kv small, #${ID}-vehs .vbr .vl2 > small { font: 600 10.5px Arial, sans-serif; color: #64748b; text-transform: uppercase; letter-spacing: .02em; }
+        #${ID}-vehs .vbr .kv.desk { background: #6d28d9; border-color: #6d28d9; color: #fff; }
+        #${ID}-vehs .vbr .kv.desk small { color: #ede9fe; }
+        #${ID}-vehs .vbr .kv .chip.mx { margin: 0; }
+        /* Kart başlığındaki etiketli bilgi kutuları */
+        #${ID}-vehs .vfacts { flex-basis: 100%; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-top: 2px; }
+        #${ID}-vehs .vf { background: #fff; border: 1px solid #cbd5e1; border-radius: 8px; padding: 4px 8px; min-width: 0; }
+        #${ID}-vehs .vf small { display: block; font: 700 10px Arial, sans-serif; color: #64748b; text-transform: uppercase; letter-spacing: .03em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        #${ID}-vehs .vf b { display: block; font: 800 15px "Segoe UI", Arial, sans-serif; color: #0f172a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        #${ID}-vehs .vf b.sm { font-size: 13px; white-space: normal; }
+        #${ID}-vehs .vf b i { font: 600 11px Arial, sans-serif; color: #64748b; font-style: normal; }
+        /* DURUM kutusu (tam genişlik): renk duruma göre */
+        #${ID}-vehs .vf.st { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; padding: 6px 10px; border-width: 2px; background: #f1f5f9; border-color: #94a3b8; }
+        #${ID}-vehs .vf.st small { flex-basis: 100%; }
+        #${ID}-vehs .vf.st .stv { font: 900 19px "Segoe UI", Arial, sans-serif; letter-spacing: .03em; white-space: nowrap; }
+        #${ID}-vehs .vf.st .stt { font: 800 15px "Segoe UI", Arial, sans-serif; white-space: nowrap; }
+        #${ID}-vehs .vf.st .stt i { font: 600 11.5px Arial, sans-serif; font-style: normal; opacity: .85; margin-left: 4px; }
+        #${ID}-vehs .vf.st .stn { font: 600 12px Arial, sans-serif; font-style: italic; opacity: .9; }
+        #${ID}-vehs .vf.st.s-desk { background: #6d28d9; border-color: #4c1d95; color: #fff; }
+        #${ID}-vehs .vf.st.s-problem { background: #dc2626; border-color: #7f1d1d; color: #fff; }
+        #${ID}-vehs .vf.st.s-rebin { background: #db2777; border-color: #831843; color: #fff; }
+        #${ID}-vehs .vf.st.s-ready { background: #16a34a; border-color: #14532d; color: #fff; }
+        #${ID}-vehs .vf.st.s-pick { background: #ea580c; border-color: #7c2d12; color: #fff; }
+        #${ID}-vehs .vf.st.s-other { background: #475569; border-color: #1e293b; color: #fff; }
+        #${ID}-vehs .vf.st[class*=" s-"]:not(.s-wait):not(.s-err):not(.s-nobatch) small { color: rgba(255,255,255,.85); }
+        #${ID}-vehs .vf.st.s-wait .stv, #${ID}-vehs .vf.st.s-err .stv, #${ID}-vehs .vf.st.s-nobatch .stv { font-size: 14px; font-weight: 600; font-style: italic; color: #64748b; letter-spacing: 0; }
+        #${ID}-vehs .vbr .kv.sk { color: #fff; border-color: transparent; }
+        #${ID}-vehs .vbr .kv.sk small { color: rgba(255,255,255,.85); }
+        #${ID}-vehs .vf.mono b { font-family: Consolas, "Courier New", monospace; font-size: 13.5px; }
+        @media (max-width: 1500px) { #${ID}-vehs .vfacts { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+        #${ID}-vehs .vbr:first-of-type { border-top: 0; }
+        #${ID}-vehs .vbr .vbid { font: 800 12.5px Consolas, "Courier New", monospace; margin-right: 4px; white-space: nowrap; }
+        #${ID}-vehs .vbr .vbid a { color: #1d4ed8; }
+        #${ID}-vehs .vbr .vbid small { font: 600 11px Arial, sans-serif; color: #64748b; margin-left: 4px; }
+        #${ID}-vehs .vbr .wpc { display: inline-block; padding: 1px 8px; border-radius: 9px; font: 700 11.5px/18px Arial, sans-serif; white-space: nowrap; }
+        #${ID}-vehs .vbr .wpc b { font-weight: 800; margin-left: 3px; }
+        #${ID}-vehs .vbr .wpc.nyp { outline: 2px solid #dc2626; }
+        #${ID}-vehs .vbr .vbt { font: 800 11.5px Arial, sans-serif; color: #334155; margin-left: 2px; white-space: nowrap; }
+        #${ID}-vehs .vbr .vbw { color: #64748b; font-style: italic; }
+        #${ID}-vehs .vbr .vbe { color: #b91c1c; font-weight: 700; }
+        #${ID}-vehs .vbr .vbe a { cursor: pointer; text-decoration: underline; margin-left: 6px; }
+    `);
+    // ---- ARAÇ DURUM ÖZETİ (CPT'ye göre) ----
+    GM_addStyle(`
+        #${ID}-vsum { display: flex; flex-direction: column; gap: 12px; margin-bottom: 18px; }
+        #${ID}-vsum:empty { display: none; margin: 0; }
+        #${ID}-vsum .vst { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font: 600 16px "Segoe UI", Arial, sans-serif; color: #0f172a; }
+        #${ID}-vsum .vst b { font-size: 19px; margin-right: 4px; }
+        #${ID}-vsum .vst .sc { padding: 4px 14px; font-size: 16px; border-radius: 10px; color: #fff; font-weight: 700; cursor: pointer; border: 2px solid transparent; }
+        #${ID}-vsum .vst .sc.sel { border-color: #0f172a; box-shadow: 0 0 0 2px #fff inset; }
+        #${ID}-vsum .vst .clr { padding: 3px 12px; border-radius: 10px; background: #fff; border: 1px solid #94a3b8; cursor: pointer; font-weight: 700; color: #334155; }
+        #${ID}-vsum .vst small { color: #64748b; font: 400 13px Arial, sans-serif; }
+        #${ID}-vsum .vsp { background: #fff; border: 3px solid #cbd5e1; border-radius: 12px; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+        #${ID}-vsum .vsh { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 16px; color: #fff; font-size: 20px; }
+        #${ID}-vsum .vsh span { font-size: 15px; opacity: .95; }
+        #${ID}-vsum .vsg { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 12px; padding: 12px; }
+        #${ID}-vsum .bx { background: #fff; border: 2px solid #cbd5e1; border-radius: 10px; padding: 10px 14px 12px; cursor: pointer; min-width: 0; }
+        #${ID}-vsum .bx:hover { box-shadow: 0 0 0 3px rgba(30,58,138,.25); }
+        #${ID}-vsum .bx.sel { box-shadow: 0 0 0 4px rgba(15,23,42,.45); }
+        #${ID}-vsum .bx.emp { opacity: .5; }
+        #${ID}-vsum .bx .bt { display: flex; justify-content: space-between; align-items: baseline; font: 800 18px "Segoe UI", Arial, sans-serif; letter-spacing: .02em; }
+        #${ID}-vsum .bx .bnum { font: 800 34px/1.1 "Segoe UI", Arial, sans-serif; color: #0f172a; }
+        #${ID}-vsum .bx .bnum small { font: 600 14px "Segoe UI", Arial, sans-serif; color: #475569; margin-left: 4px; }
+        #${ID}-vsum .bx .bm { font: 600 14px "Segoe UI", Arial, sans-serif; color: #334155; margin: 3px 0 8px; display: flex; flex-direction: column; gap: 1px; }
+        #${ID}-vsum .bx .bm .avg { font-size: 15px; color: #0f172a; }
+        #${ID}-vsum .bx .bm .avg b { font-size: 17px; }
+        #${ID}-vsum .bx .bnames { display: flex; flex-wrap: wrap; gap: 5px; max-height: 110px; overflow-y: auto; }
+        #${ID}-vsum .bx .bnames span { padding: 2px 9px; border-radius: 8px; background: #fff; border: 1px solid #cbd5e1; color: #0f172a; font: 700 14px Consolas, "Courier New", monospace; white-space: nowrap; cursor: pointer; }
+        #${ID}-vsum .bx .bnames span:hover { background: #e0e7ff; }
+        #${ID}-vsum .bx .bnames span i { font-style: normal; margin-left: 4px; font-weight: 800; }
+        #${ID}-vsum .bx .bnone { color: #94a3b8; font: 400 15px Arial, sans-serif; }
+        #${ID}-vehs .ch { gap: 6px 10px; }
+        #${ID}-vehs .ch .crem { flex-basis: auto; margin-left: auto; font-size: 14px; }
+        #${ID}-vehs .ch .vid small { font: 600 11px Arial, sans-serif; color: #64748b; margin-left: 6px; }
+        #${ID}-vehs .ch > .vf.st { flex-basis: 100%; gap: 4px 12px; padding: 5px 10px; }
+        #${ID}-vehs .ch > .vf.st .stv { font-size: 18px; }
+        #${ID}-vehs .ch .vline { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 4px 16px; font: 600 13px "Segoe UI", Arial, sans-serif; color: #334155; }
+        #${ID}-vehs .ch .vline b { color: #0f172a; font-weight: 800; }
+        #${ID}-vehs .ch .vline b.mono { font-family: Consolas, "Courier New", monospace; }
+        #${ID}-vehs .ch .vline b i { font-style: normal; color: #64748b; }
+        #${ID}-vehs .vbat { padding: 5px 10px 6px; }
+        #${ID}-vehs .vbh:empty { display: none; }
+        #${ID}-vehs .vbr { padding: 3px 0; }
+        #${ID}-vehs .vbr .wpc { font-size: 12.5px; line-height: 20px; }
+        #${ID}-vehs th:nth-child(1) { width: 28%; }
+        #${ID}-vehs th:nth-child(3) { width: 24%; }
+        #${ID}-vehs th:nth-child(4) { width: 14%; }
+        #${ID}-vsum .vavg { gap: 10px; }
+        #${ID}-vsum .vavg .avgc { display: inline-flex; align-items: baseline; gap: 8px; background: #fff; border: 2px solid; border-radius: 10px; padding: 5px 14px; font: 700 16px "Segoe UI", Arial, sans-serif; }
+        #${ID}-vsum .vavg .avgc b { font-size: 21px; color: #0f172a; }
+        #${ID}-vsum .vavg .avgc small { font: 600 13px Arial, sans-serif; color: #64748b; }
+        #${ID}-vehs .card.flash { outline: 4px solid #f59e0b; outline-offset: 2px; transition: outline-color .3s; }
+    `);
+    GM_addStyle(`
+        #${ID}-cards .at { background: #1e3a8a; color: #fff; }
+        #${ID}-bar .vbtns { display: flex; flex-wrap: wrap; gap: 6px; }
+        #${ID}-bar button.vb { background: #fff; color: #1e3a8a; border: 1px solid #94a3b8; }
+        #${ID}-bar button.vb:hover { background: #eff6ff; }
+        #${ID}-bar button.vb.active { background: #1e3a8a; color: #fff; border-color: #1e3a8a; }
+        #${ID}-cards .ch .ctime.near { background: #ef4444; color: #fff !important; padding: 0 8px; border-radius: 999px; font-size: 14px; }
+        #${ID}-locs { background: #f0fdfa; border: 2px solid #0f766e; border-radius: 12px; padding: 12px; margin-bottom: 26px; }
+        #${ID}-locs:empty { display: none; margin: 0; padding: 0; border: 0; }
+        #${ID}-locs .at { background: #0f766e; color: #fff; }
+        #${ID}-locs .card { border: 1px solid #14b8a6; }
+        #${ID}-locs .tcpt { display: inline-block; margin-top: 3px; padding: 2px 10px; border-radius: 999px; background: #e0f2fe; color: #075985; font: 800 13px Arial, sans-serif; white-space: nowrap; }
+        #${ID}-locs .tcpt.near { background: #ef4444; color: #fff; }
+        #${ID}-dwells { background: #fff7ed; border: 2px solid #c2410c; border-radius: 12px; padding: 12px; margin-bottom: 26px; }
+        #${ID}-dwells:empty { display: none; margin: 0; padding: 0; border: 0; }
+        #${ID}-dwells .at { background: #c2410c; color: #fff; }
+        #${ID}-dwells .card { border: 1px solid #fb923c; }
+        #${ID}-dwells td.tote { font: 800 15px Consolas, "Courier New", monospace; color: #0f172a; background: #f8fafc; border-left: 5px solid #ea580c; }
+        #${ID}-dwells .tcpt { display: inline-block; margin-top: 3px; padding: 2px 10px; border-radius: 999px; background: #e0f2fe; color: #075985; font: 800 13px Arial, sans-serif; white-space: nowrap; }
+        #${ID}-dwells .tcpt.near { background: #ef4444; color: #fff; }
+        #${ID}-dwells td.dw { font-size: 15px; }
+        #${ID}-dwells tr.dw60 td.dw { color: #b91c1c; }
+        #${ID}-dwells tr.dw30 td.dw { color: #c2410c; }
+        #${ID}-dwells .ch .cmx { font: 800 14px "Segoe UI", Arial, sans-serif; color: #9a3412; }
+        #${ID}-cards { margin-bottom: 26px; }
+        #${ID}-cards:empty { display: none; margin: 0; }
+        #${ID}-bar { flex-direction: row; align-items: flex-start; gap: 18px; padding: 14px 18px; }
+        #${ID}-bar .bcol { display: flex; flex-direction: column; gap: 12px; flex: 1; min-width: 0; }
+        #${ID}-bar .row { gap: 10px 14px; }
+        #${ID}-bar .row > b { font-size: 14px; min-width: 104px; }
+        #${ID}-bar input[type=text], #${ID}-bar select { padding: 8px 12px; font-size: 15px; border-radius: 8px; }
+        #${ID}-bar input[type=text] { width: 260px; }
+        #${ID}-bar button { padding: 8px 18px; font-size: 15px; border-radius: 8px; }
+        #${ID}-status { font-size: 14px; }
+        #${ID}-head { background: #3730a3; }
+        #${ID}-cards td.tote, #${ID}-locs td.tote { font: 800 15px Consolas, "Courier New", monospace; color: #0f172a; background: #f8fafc; border-left: 5px solid #3b82f6; }
+        #${ID}-locs td.tote { border-left-color: #14b8a6; }
+        #${ID}-sum.sumcard { flex: 0 0 430px; max-width: 430px; gap: 8px; padding: 12px 14px; font-size: 14px; border-radius: 12px; }
+        #${ID}-sum span { font-size: 14px; padding: 4px 11px; border-radius: 9px; }
+    `);
+
+    // ==============================================================
+    // LOC: lokasyon bulma motoru (cache + API)
+    // Anahtar: "tote::shipment". ÖNCELİK: kuyruk, prioFn(key) değerine göre küçükten büyüğe sıralanır.
+    // ==============================================================
+    const Loc = (() => {
+        const queue = [];
+        const inflight = new Set();
+        const mem = new Map();        // key -> { f, o, n, l, d, t }
+        const rowsCache = new Map();  // tote -> { t, p: Promise<rows|'AUTH'|null> }
+        const subs = [];
+        let running = 0;
+        let curLimit = Math.min(START_CONCURRENCY, MAX_CONCURRENCY);
+        let lastThrottle = 0;
+        let okStreak = 0;
+        let endpoint = ENDPOINT || '';
+        let epPromise = null;
+        let debugShown = false;
+        let fatal = '';
+        let prioFn = () => 0;
+        let dirty = false;
+
+        try {
+            if (!endpoint) {
+                const saved = GM_getValue('tl_ep', null);
+                if (saved && saved.fc === fcName && Date.now() - saved.t < 7 * 86400000) endpoint = saved.v;
+            }
+        } catch (e) { /* */ }
+
+        // eski cache kayıtlarını temizle
+        try {
+            for (const k of GM_listValues()) {
+                if (k.startsWith('tlc10:') || k.startsWith('tla:') || k.startsWith('tlr:') || k.startsWith('tlc:') ||
+                    k.startsWith('tlc3:') || k.startsWith('tlc5:') || k.startsWith('tlc6:') ||
+                    k.startsWith('tlc7:') || k.startsWith('tlc8:') || k.startsWith('tlc9:')) {
+                    GM_deleteValue(k);
+                }
+            }
+        } catch (e) { /* */ }
+
+        const emit = (type, id) => subs.forEach(cb => { try { cb(type, id); } catch (e) { console.error(`[${ID}]`, e); } });
+
+        function cached(key) {
+            const v = mem.get(key);
+            if (!v) return null;
+            return Date.now() - v.t > (v.f ? TTL_FOUND_MS : TTL_NF_MS) ? null : v;
+        }
+
+        function post(ep, id, body, more) {
+            return new Promise(resolve => {
+                GM_xmlhttpRequest({
+                    method: 'POST',
+                    url: apiUrl(more ? ep + '-more' : ep),
+                    data: body || ('s=' + encodeURIComponent(id)),
+                    headers: {
+                        'Content-Type': 'application/x-www-form-urlencoded',
+                        'Accept': 'text/html, */*; q=0.01',
+                        ...(more ? { 'X-Requested-With': 'XMLHttpRequest' } : {}),
+                        'Origin': qifcrOrigin(),
+                        'Referer': `${qifcrOrigin()}/${encodeURIComponent(fcName)}/results?s=${encodeURIComponent(id)}`
+                    },
+                    anonymous: false,
+                    withCredentials: true,
+                    timeout: more ? MORE_TIMEOUT : REQUEST_TIMEOUT,
+                    onload: res => {
+                        if (DEBUG && !debugShown) { debugShown = true; console.log(`[${ID}] ilk yanıt (${ep}):`, res.status, (res.responseText || '').slice(0, 3000)); }
+                        resolve({ status: res.status, text: res.responseText || '' });
+                    },
+                    onerror: () => resolve({ error: true }),
+                    ontimeout: () => resolve({ error: true })
+                });
+            });
+        }
+
+        // Çalışan endpoint'i bul
+        function discoverEndpoint(probeId) {
+            if (endpoint) return Promise.resolve(endpoint);
+            if (epPromise) return epPromise;
+            epPromise = (async () => {
+                const tried = [];
+                for (const ep of ENDPOINT_CANDIDATES) {
+                    const r = await post(ep, probeId);
+                    tried.push(`${ep}: ${r.error ? 'bağlantı hatası' : 'HTTP ' + r.status}`);
+                    if (!r.error && r.status >= 200 && r.status < 300 && parseHistoryRows(r.text) !== null) {
+                        endpoint = ep;
+                        try { GM_setValue('tl_ep', { v: ep, fc: fcName, t: Date.now() }); } catch (e) { /* */ }
+                        console.log(`[${ID}] endpoint bulundu: ${ep}`);
+                        return ep;
+                    }
+                }
+                fatal = 'Inventory history endpoint\'i bulunamadı (' + tried.join(' | ') + '). ' +
+                    'F12 > Network\'te qifcr sonuç sayfasındaki inventory history isteğinin adını bulup scriptte ENDPOINT değerine yaz.';
+                console.warn(`[${ID}] ${fatal}`);
+                return '';
+            })();
+            return epPromise;
+        }
+
+        function throttleDown() {
+            okStreak = 0;
+            const now = Date.now();
+            if (now - lastThrottle < 1000) return;
+            lastThrottle = now;
+            curLimit = Math.max(MIN_CONCURRENCY, Math.floor(curLimit * 0.7));
+        }
+
+        function noteOk() {
+            if (++okStreak >= 15 && curLimit < MAX_CONCURRENCY) {
+                curLimit = Math.min(MAX_CONCURRENCY, curLimit + 8);
+                okStreak = 0;
+            }
+        }
+
+        async function postRetry(ep, id, body) {
+            for (let i = 0; i < MAX_ATTEMPTS; i++) {
+                const r = await post(ep, id, body, true);
+                if (!r.error && r.status >= 200 && r.status < 300) return r;
+                if (r.error || r.status === 429 || r.status >= 500) throttleDown();
+                if (r.status === 401 || r.status === 403) return 'AUTH';
+                if (i < MAX_ATTEMPTS - 1) await sleep(300 * (i + 1));
+            }
+            return null;
+        }
+
+        function describePage(rows, id, token) {
+            let dest = 0, src = 0, newestDest = null;
+            for (const r of rows) {
+                if (r.n.includes(id)) { dest++; if (!newestDest) newestDest = r; }
+                if (r.o.includes(id)) src++;
+            }
+            let st = 'token yok';
+            try {
+                const nt = JSON.parse(token).request.nextToken;
+                const o = typeof nt === 'string' ? JSON.parse(nt) : nt;
+                st = `firstResult=${o.firstResult}, kaynakAramaBitti=${o.isSourceContainerSearchComplete}, hasNext=${o.hasNext}`;
+            } catch (e) { /* */ }
+            return `${rows.length} satır [${rows[0] && rows[0].d} → ${rows[rows.length - 1] && rows[rows.length - 1].d}] ` +
+                `tote HEDEF(New Bin)=${dest} KAYNAK(Old Bin)=${src}` +
+                (newestDest ? ` ilk hedef satırı: ${newestDest.d} OldBin=${newestDest.o}` : '') + ` | ${st}`;
+        }
+
+        function tokenPhase(token) {
+            try {
+                const nt = JSON.parse(token).request.nextToken;
+                const o = typeof nt === 'string' ? JSON.parse(nt) : nt;
+                if (!o || typeof o.isSourceContainerSearchComplete !== 'boolean') return null;
+                return { srcDone: o.isSourceContainerSearchComplete, first: o.firstResult };
+            } catch (e) { return null; }
+        }
+        function phase2Token(token) {
+            try {
+                const tj = JSON.parse(token);
+                const nt = tj.request.nextToken;
+                const isStr = typeof nt === 'string';
+                const o = isStr ? JSON.parse(nt) : { ...nt };
+                o.isSourceContainerSearchComplete = true;
+                o.firstResult = 0;
+                o.hasNext = true;
+                tj.request.nextToken = isStr ? JSON.stringify(o) : o;
+                return JSON.stringify(tj);
+            } catch (e) { return null; }
+        }
+
+        const maxTs = list => {
+            let m = null;
+            for (const r of list) { const t = historyTimestamp(r.d); if (t !== null && (m === null || t > m)) m = t; }
+            return m;
+        };
+
+        // SONDAN OKUMA (TAIL_FIRST açıkken)
+        async function loadFromEnd(ep, id, firstRows, token) {
+            const t0 = Date.now();
+            const bail = why => { if (DEBUG) console.log(`[${ID}] ${id}: SONDAN OKUMA İPTAL -> ${why} (${Date.now() - t0} ms)`); return null; };
+            try {
+                if (!token || !firstRows.length) return bail('token/satır yok');
+                const tj = JSON.parse(token);
+                const total = Number(tj.totalRecordCount);
+                const nt = tj.request && tj.request.nextToken;
+                if (!total || !nt) return bail(`totalRecordCount=${tj.totalRecordCount}, nextToken=${nt ? 'var' : 'yok'}`);
+                const ntIsStr = typeof nt === 'string';
+                const ntObj = ntIsStr ? JSON.parse(nt) : nt;
+                const step = Math.min(firstRows.length, PAGE_SIZE);
+                if (total <= firstRows.length) return bail(`total=${total} <= ilk sayfa ${firstRows.length}`);
+                const offsets = [];
+                for (let o = firstRows.length; o < total; o += step) offsets.push(o);
+                if (!offsets.length || offsets.length > MAX_MORE_PAGES) return bail(`sayfa sayısı=${offsets.length}, total=${total}`);
+                offsets.reverse();
+                const firstMax = maxTs(firstRows);
+                if (firstMax === null) return bail('ilk sayfada tarih okunamadı');
+                const all = firstRows.slice();
+                const seen = new Set(all.map(rowSig));
+                let checkedOrder = false;
+
+                for (let i = 0; i < offsets.length; i += TAIL_BATCH) {
+                    const batch = offsets.slice(i, i + TAIL_BATCH);
+                    const results = await Promise.all(batch.map(o => {
+                        const t2 = JSON.parse(token);
+                        const n2 = { ...ntObj, firstResult: o, hasNext: true };
+                        t2.request.nextToken = ntIsStr ? JSON.stringify(n2) : n2;
+                        return postRetry(ep, id, 'token=' + encodeURIComponent(JSON.stringify(t2)));
+                    }));
+                    if (results.some(r => !r || r === 'AUTH')) return bail('sayfa isteği başarısız');
+                    let hit = false;
+                    results.forEach(r => {
+                        const more = parseRowsAny(r.text);
+                        if (!checkedOrder && i === 0 && r === results[0]) {
+                            const lm = maxTs(more);
+                            if (lm === null || lm <= firstMax) { checkedOrder = null; return; }
+                            checkedOrder = true;
+                        }
+                        for (const row of more) {
+                            const s = rowSig(row);
+                            if (!seen.has(s)) { seen.add(s); all.push(row); }
+                            if (row.o.includes(id) || row.n.includes(id)) hit = true;
+                        }
+                    });
+                    if (checkedOrder === null) return bail('sıra eski->yeni doğrulanamadı');
+                    if (hit) return all;
+                }
+                return all;
+            } catch (e) { return bail('hata: ' + e.message); }
+        }
+
+        // İlk sayfadan sonra kalan sayfaları (inventory-history-more) çekip tüm satırları birleştir.
+        async function loadMore(ep, id, firstRows, firstText, specP) {
+            const all = firstRows.slice();
+            const seen = new Set(all.map(rowSig));
+            let fetched = all.length, lastCount = all.length;
+            let token = findToken(firstText);
+            if (DEBUG) console.log(`[${ID}] ${id}: SAYFA 1: ${describePage(all, id, token)}`);
+            const tLoad = Date.now();
+            if (PHASE_SKIP && token && tokenHasNext(token)) {
+                const st = tokenPhase(token);
+                if (st) {
+                    if (st.srcDone) {
+                        if (all.some(r => r.n.includes(id))) return all;
+                    } else {
+                        const t2 = phase2Token(token);
+                        if (t2) {
+                            let r = null, spec = false;
+                            if (specP) {
+                                const sr = await specP;
+                                if (sr && !sr.error && sr.status >= 200 && sr.status < 300 && parseRowsAny(sr.text).some(row => row.n.includes(id))) { r = sr; spec = true; }
+                            }
+                            if (!r) r = await postRetry(ep, id, 'token=' + encodeURIComponent(t2));
+                            if (r && r !== 'AUTH') {
+                                const more = parseRowsAny(r.text);
+                                let added = 0;
+                                for (const row of more) {
+                                    const s = rowSig(row);
+                                    if (!seen.has(s)) { seen.add(s); all.push(row); added++; }
+                                }
+                                if (DEBUG) console.log(`[${ID}] ${id}: HEDEF aşamasına atlandı${spec ? ' [paralel istek]' : ' [ayrı istek]'}: ${describePage(more, id, findToken(r.text))} | yeni=${added}`);
+                                if (more.some(row => row.n.includes(id))) return all;
+                            }
+                        }
+                    }
+                }
+            }
+            if (TAIL_FIRST && token && tokenHasNext(token)) {
+                const tail = await loadFromEnd(ep, id, firstRows, token);
+                if (tail) return tail;
+            }
+            for (let p = 0; p < MAX_MORE_PAGES; p++) {
+                if (token ? !tokenHasNext(token) : lastCount < PAGE_SIZE) break;
+                const body = 'token=' + encodeURIComponent(token || buildToken(id, fetched));
+                const r = await postRetry(ep, id, body);
+                if (!r || r === 'AUTH') break;
+                const more = parseRowsAny(r.text);
+                fetched += more.length;
+                lastCount = more.length;
+                let added = 0;
+                for (const row of more) {
+                    const s = rowSig(row);
+                    if (!seen.has(s)) { seen.add(s); all.push(row); added++; }
+                }
+                if (DEBUG) console.log(`[${ID}] ${id}: SAYFA ${p + 2} (${Date.now() - tLoad} ms): ${describePage(more, id, findToken(r.text))} | yeni=${added}`);
+                if (!added) break;
+                const nt = findToken(r.text);
+                token = nt && nt !== token ? nt : null;
+            }
+            return all;
+        }
+
+        // Bir tote'un tüm history satırlarını çek ('AUTH' = yetki yok, null = başarısız)
+        async function fetchRows(ep, id) {
+            if (WINDOW_FIRST) {
+                for (const wm of WINDOW_MINUTES) {
+                    const tw = Date.now();
+                    const wr = await postRetry(ep, id, 'token=' + encodeURIComponent(buildToken(id, 0, false, wm)));
+                    if (!wr || wr === 'AUTH') break;
+                    const wrows = parseRowsAny(wr.text);
+                    const all = await loadMore(ep, id, wrows, wr.text, null);
+                    const hits = all.filter(x => x.o.includes(id) || x.n.includes(id)).length;
+                    if (DEBUG) console.log(`[${ID}] ${id}: PENCERE son ${wm} dk: ${all.length} satır, eşleşen=${hits} (${Date.now() - tw} ms)`);
+                    if (hits) return all;
+                }
+            }
+            if (DEST_ONLY) {
+                const rr = await post(ep, id, 'token=' + encodeURIComponent(buildToken(id, 0, true)), true);
+                if (!rr.error && rr.status >= 200 && rr.status < 300) {
+                    const rws = parseRowsAny(rr.text);
+                    if (rws.some(x => x.n.includes(id))) return rws;
+                }
+            }
+            const specP = (PHASE_SKIP && SPECULATIVE)
+                ? post(ep, id, 'token=' + encodeURIComponent(buildToken(id, 0, true)), true).catch(() => ({ error: true }))
+                : null;
+            for (let i = 0; i < MAX_ATTEMPTS; i++) {
+                const r = await post(ep, id);
+                if (!r.error && r.status >= 200 && r.status < 300) {
+                    const rows = parseHistoryRows(r.text);
+                    if (rows) return await loadMore(ep, id, rows, r.text, specP);
+                    if (i < MAX_ATTEMPTS - 1) await sleep(100);
+                } else {
+                    if (r.error || r.status === 429 || r.status >= 500) throttleDown();
+                    if (r.status === 401 || r.status === 403) {
+                        fatal = `qifcr oturumu/yetkisi yok (HTTP ${r.status}). qifcr sayfasını bir kez açıp giriş yap.`;
+                        return 'AUTH';
+                    }
+                    if (i < MAX_ATTEMPTS - 1) await sleep(300 * (i + 1));
+                }
+            }
+            return null;
+        }
+
+        async function lookup(key) {
+            const sep = key.indexOf('::');
+            const id = sep >= 0 ? key.slice(0, sep) : key;
+            const ep = await discoverEndpoint(id);
+            if (!ep) return { f: false, err: true };
+
+            let entry = rowsCache.get(id);
+            if (!entry || Date.now() - entry.t > TTL_FOUND_MS) {
+                entry = { t: Date.now(), p: fetchRows(ep, id) };
+                rowsCache.set(id, entry);
+            }
+            const rows = await entry.p;
+            if (rows === 'AUTH') return { f: false, err: true };
+            if (!rows) {
+                rowsCache.delete(id);
+                return { f: false, err: true };
+            }
+            return matchHistory(rows, id);
+        }
+
+        function finish(key, r) {
+            running--;
+            inflight.delete(key);
+            if (!r.err) {
+                noteOk();
+                const rec = { id: key.split('::')[0], f: !!r.f, o: r.o || '', n: r.n || '', l: r.l || '', d: r.d || '', t: Date.now() };
+                mem.set(key, rec);
+            } else {
+                mem.set(key, { f: false, err: true, o: '', n: '', t: Date.now() - TTL_NF_MS + 5000 });
+            }
+            emit('update', key);
+            pump();
+        }
+
+        function sortQueue() {
+            if (!dirty) return;
+            dirty = false;
+            if (queue.length < 2) return;
+            const pr = new Map();
+            for (const k of queue) { let v = 0; try { v = Number(prioFn(k)); } catch (e) { /* */ } pr.set(k, Number.isNaN(v) ? 0 : v); }
+            queue.sort((a, b) => pr.get(a) - pr.get(b));
+        }
+
+        function pump() {
+            sortQueue();
+            while (running < curLimit && queue.length) {
+                const key = queue.shift();
+                running++;
+                inflight.add(key);
+                lookup(key).then(r => finish(key, r), () => finish(key, { f: false, err: true }));
+            }
+            emit(running || queue.length ? 'progress' : 'idle');
+        }
+
+        function request(keys, force = false) {
+            fatal = '';
+            const fresh = [];
+            for (const key of new Set(keys)) {
+                if (!key) continue;
+                if (inflight.has(key) && !force) continue;
+                if (!force) {
+                    const c = cached(key);
+                    if (c) { mem.set(key, c); emit('update', key); continue; }
+                } else {
+                    mem.delete(key);
+                    rowsCache.delete(key.split('::')[0]);
+                }
+                fresh.push(key);
+            }
+            const freshSet = new Set(fresh);
+            const rest = queue.filter(k => !freshSet.has(k));
+            queue.length = 0;
+            queue.push(...rest, ...fresh);
+            dirty = true;
+            pump();
+        }
+
+        return {
+            request,
+            setPrio: fn => { prioFn = fn || (() => 0); dirty = true; },
+            reprioritize: () => { dirty = true; pump(); },
+            get: key => mem.get(key) || null,
+            pendingCount: () => queue.length + running,
+            error: () => fatal,
+            sub: cb => subs.push(cb)
+        };
+    })();
+
+    const locKey = (id, ship) => `${id}::${ship || ''}`;
+    // PAKET MASASI: AtDestination'daki tote'un son hareketinin New Bin'i "SP..." ile başlıyorsa tote paket masasındadır.
+    const SP_RE = /^sp/i;
+    const packDesk = r => {
+        if (!r || !r.f || !r.id) return '';
+        if (!SP_RE.test(clean(r.n || ''))) return '';
+        const info = liveSink.get(r.id);
+        if (!info || !/atdestination/i.test(info.workPool || '')) return '';
+        const o = clean(info.outer || '');
+        return o && o !== '-' ? o : '';
+    };
+    const locOf = r => {
+        if (!r || !r.f) return '';
+        const v = clean(r.l || r.o || '');
+        return LOC_RE.test(v) ? v : packDesk(r);
+    };
+    const locText = r => (!r ? 'Aranıyor…' : (r.err ? 'Hata' : (packDesk(r) ? '📦 ' + packDesk(r) : (locOf(r) || '—'))));
+    const locClass = r => (!r ? 'pending' : (r.err ? 'nf' : (packDesk(r) ? 'desk' : (locOf(r) ? 'ok' : 'nf'))));
+    const locTitle = r => (r && r.err ? 'Sorgu başarısız (qifcr yanıt vermedi veya oturum yok). "Tara" ile tekrar dene.' : r && r.f ? `${packDesk(r) ? 'Paket masasında: ' + packDesk(r) + ' (Outer Scannable ID)\n' : ''}Old Bin: ${r.o || '-'}\nNew Bin: ${r.n || '-'}\nSon hareket: ${r.d || '-'}` : '');
+
+    // Process path yardımcıları
+    const ppKey = pp => String(pp || '').toLowerCase().replace(/[\s_-]/g, '');
+    const isAllowedPp = pp => PP_ORDER.includes(ppKey(pp));
+    const ppRank = pp => { const i = PP_ORDER.indexOf(ppKey(pp)); return i < 0 ? PP_ORDER.length : i; };
+
+    // CPT zamanı (ms). Okunamazsa Infinity.
+    const parseLocal = s => {
+        const m = clean(s).match(/(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
+        return m ? new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)) : null;
+    };
+    const cptTime = raw => {
+        if (!raw || raw === '-') return Infinity;
+        const pl = parseLocal(raw);
+        if (pl) return pl.getTime();
+        let t = Date.parse(raw);
+        if (Number.isNaN(t)) t = Date.parse(String(raw).replace(/\s+/, 'T'));
+        return Number.isNaN(t) ? Infinity : t;
+    };
+    // Öncelik değeri: seçili (öncelikli) CPT = en başta; sonra CPT zamanı; eşitlikte process path sırası.
+    const prioValue = (selected, cptTs, pp) =>
+        (selected ? 0 : 1) * 1e14 + (Number.isFinite(cptTs) ? cptTs : 9e13) + ppRank(pp);
+
+    // ==============================================================
+    // PANEL (Rodeo'nun tüm sayfalarında sağ kenar sekmesi "Pack Tracking")
+    // ==============================================================
+    const AUTO_SCAN_MIN_GAP = 60 * 1000;   // panel tekrar açılınca son tarama bundan yeniyse otomatik tarama yapılmaz
+    const VEH_SCAN_CONCURRENCY = 2;        // araç aşamaları aynı anda en fazla kaç pool okunur
+    let overlay = null, rows = [], rowById = new Map(), groupList = [], secList = [];
+    let dockH = null;           // sağ kenar sekmesi (dock) tutacağı
+    let sortKey = 'dwellDesc';  // dwellDesc | dwellAsc | loc  (varsayılan: dwell uzun → kısa)
+    let scanToken = 0;          // yeni tarama başlayınca eski işlemleri durdurur
+    let scanning = false, lastScanEnd = 0;
+    let finalRendered = false;
+    let remTimer = null;
+    let bufDwell = new Map();   // normalize Pick Batch ID -> batch'te okunan en uzun dwell (dk)
+    let bufVeh = new Map();     // araç adı -> { name, ids:Set, recs:[] }
+    let vehList = [], vehSecs = [];
+    let locList = [], locSecs = [], locSig = '';
+    let dwList = [];
+    let viewKey = '';           // Görünüm: '' | cpt | veh | loc
+    let liveSink = new Map();
+    let prioCpts = new Set();
+    let scanT0 = 0, listMs = null, doneMs = null, listDone = false, stopwatch = null;
+
+    // ---- Kalıcı tercihler (IndexedDB) ----
+    const IDB_NAME = `${ID}-prefs`;
+    const IDB_STORE = 'kv';
+    const PREF_SORTS = ['dwellAsc', 'dwellDesc', 'loc'];
+    const PREF_ZOOMS = ['1', '1.15', '1.3'];
+    const PREF_VIEWS = ['', 'veh', 'cpt', 'loc', 'dwell'];
+    let prefZoom = '1';
+    let prefPrio = '';
+    const idbP = new Promise(resolve => {
+        try {
+            const rq = indexedDB.open(IDB_NAME, 1);
+            rq.onupgradeneeded = () => { try { rq.result.createObjectStore(IDB_STORE); } catch (e) { /* */ } };
+            rq.onsuccess = () => resolve(rq.result);
+            rq.onerror = () => resolve(null);
+            rq.onblocked = () => resolve(null);
+        } catch (e) { resolve(null); }
+    });
+    const idbGet = key => idbP.then(db => (!db ? undefined : new Promise(res => {
+        try {
+            const rq = db.transaction(IDB_STORE, 'readonly').objectStore(IDB_STORE).get(key);
+            rq.onsuccess = () => res(rq.result);
+            rq.onerror = () => res(undefined);
+        } catch (e) { res(undefined); }
+    })));
+    const idbSet = (key, val) => idbP.then(db => {
+        if (!db) return;
+        try { db.transaction(IDB_STORE, 'readwrite').objectStore(IDB_STORE).put(val, key); } catch (e) { /* */ }
+    });
+    const prefsReady = Promise.all([idbGet('sortKeyV2'), idbGet('zoom'), idbGet('prio'), idbGet('view')]).then(([s, z, p, v]) => {
+        if (PREF_SORTS.includes(s)) sortKey = s;
+        if (PREF_ZOOMS.includes(z)) prefZoom = z;
+        if (typeof p === 'string') prefPrio = p;
+        if (PREF_VIEWS.includes(v)) viewKey = v;
+        prioCpts = prefPrio ? new Set([prefPrio]) : new Set();
+    }).catch(() => { /* */ });
+
+    function paintViewButtons() {
+        if (!overlay) return;
+        overlay.querySelectorAll('.vb').forEach(b => b.classList.toggle('active', b.dataset.view === viewKey));
+    }
+
+    function setView(v) {
+        viewKey = PREF_VIEWS.includes(v) ? v : '';
+        idbSet('view', viewKey);
+        paintViewButtons();
+        applyFilters();
+    }
+
+    function applyPrefsToUi() {
+        if (!overlay) return;
+        const s = overlay.querySelector(`#${ID}-sort`);
+        if (s) s.value = sortKey;
+        const z = overlay.querySelector(`#${ID}-zoom`);
+        if (z) z.value = prefZoom;
+        const b = overlay.querySelector(`#${ID}-body`);
+        if (b) b.style.zoom = prefZoom;
+        const p = overlay.querySelector(`#${ID}-prio`);
+        if (p && prefPrio && [...p.options].some(o => o.value === prefPrio)) p.value = prefPrio;
+        paintViewButtons();
+        if (rows.length || bufVeh.size) applyFilters();
+    }
+
+    function paintTimer() {
+        const el = overlay && overlay.querySelector(`#${ID}-timer`);
+        if (!el || !scanT0) return;
+        const now = doneMs !== null ? doneMs : Date.now() - scanT0;
+        el.textContent = `⏱ ${fmtDur(now)}${listMs !== null ? ` (liste okuma ${fmtDur(listMs)})` : ''}`;
+    }
+    function stopStopwatch() { if (stopwatch) { clearInterval(stopwatch); stopwatch = null; } }
+
+    const panelKey = id => locKey(id, '');
+
+    const panelPrio = key => {
+        const r = liveSink.get(key.split('::')[0]);
+        if (!r) return 9e15;
+        return prioValue(prioCpts.has(r.cptRaw), r.cptTs, r.pp);
+    };
+
+    // ---- biçimlendirme yardımcıları ----
+    const MONTHS = ['Oca', 'Şub', 'Mar', 'Nis', 'May', 'Haz', 'Tem', 'Ağu', 'Eyl', 'Eki', 'Kas', 'Ara'];
+    const pad2 = n => String(n).padStart(2, '0');
+    const fmtCpt = raw => {
+        const d = parseLocal(raw);
+        return d ? `${pad2(d.getDate())} ${MONTHS[d.getMonth()]} ${pad2(d.getHours())}:${pad2(d.getMinutes())}` : (raw || '-');
+    };
+    const fmtSpan = ms => {
+        const mins = Math.max(0, Math.round(ms / 60000));
+        const d = Math.floor(mins / 1440), h = Math.floor((mins % 1440) / 60), m = mins % 60;
+        if (d) return `${d}g ${h}sa`;
+        if (h) return `${h}sa ${m}dk`;
+        return `${m}dk`;
+    };
+
+    function remInfo(cptDate) {
+        if (!cptDate) return null;
+        const target = new Date(cptDate.getTime() - CPT_BUFFER_MIN * 60000);
+        const diff = target.getTime() - Date.now();
+        const hhmm = `${pad2(target.getHours())}:${pad2(target.getMinutes())}`;
+        return diff >= 0
+            ? { text: `${hhmm}'e kalan ${fmtSpan(diff)}`, urgent: diff <= URGENT_MIN * 60000 }
+            : { text: `${hhmm} geçti (${fmtSpan(-diff)} önce)`, urgent: true };
+    }
+
+    const cleanDwell = s => {
+        const v = clean(s);
+        const ms = v.match(/(?:\d+\s*[dhms]\s*)+/gi);
+        return ms ? clean(ms[ms.length - 1]) : v;
+    };
+
+    const durationMinutes = text => {
+        if (!/^(?:\d+\s*[dhms]\s*)+$/i.test(text)) return Infinity;
+        let total = 0, m;
+        const re = /(\d+)\s*([dhms])/gi;
+        while ((m = re.exec(text))) {
+            const v = +m[1], u = m[2].toLowerCase();
+            total += u === 'd' ? v * 1440 : u === 'h' ? v * 60 : u === 'm' ? v : v / 60;
+        }
+        return total;
+    };
+
+    function noteDwell(map, batch, mins) {
+        if (!map || !batch || batch === '-' || !Number.isFinite(mins)) return;
+        const k = normB(batch);
+        const cur = map.get(k);
+        if (cur === undefined || mins > cur) map.set(k, mins);
+    }
+
+    // ---- ARAÇ kaydı ----
+    const vehName = id => {
+        const v = clean(id);
+        for (const [re, to] of VEH_ALIAS) if (re.test(v)) return v.replace(re, to);
+        return v;
+    };
+    const vehIdOf = (outer, loc) => [outer, loc].map(clean).find(v => v && VEH_RE.test(v) && !BUFFER_RE.test(v) && !TOTE_RE.test(v)) || '';
+    // rec: { outer, cont, cptRaw, pp, pool, qty, shipId, dwellRaw }
+    function noteVeh(map, rec) {
+        if (!map || !VEH_ON || !rec) return;
+        const id = vehIdOf(rec.outer, rec.cont);
+        if (!id) return;
+        const k = vehName(id);
+        let e = map.get(k);
+        if (!e) { e = { name: k, ids: new Set(), recs: [] }; map.set(k, e); }
+        e.ids.add(id);
+        const dm = durationMinutes(rec.dwellRaw || '');
+        e.recs.push({ ...rec, veh: id, cptTs: cptTime(rec.cptRaw), dwellMin: Number.isFinite(dm) ? dm : null });
+    }
+
+    const PP_COLORS = {
+        ppmultismallmppb: ['#dbeafe', '#1e40af'],
+        ppmultinonsort: ['#fce7f3', '#9d174d'],
+        ppsingles: ['#fef3c7', '#92400e'],
+        ppgiftwrap: ['#dcfce7', '#166534'],
+        ppgiftwrapsingles: ['#ede9fe', '#5b21b6']
+    };
+    const ppColor = pp => PP_COLORS[ppKey(pp)] || ['#e2e8f0', '#334155'];
+    const shortPp = pp => (pp || '-').replace(/^PP/, '');
+
+    const shortPool = wp => (wp || '-').replace(/^Picking/, '').replace(/^Picked(?=[A-Z])/, '');
+    const POOL_COLORS = {
+        inprogress: ['#fef3c7', '#92400e'],
+        intransit: ['#dbeafe', '#1e40af'],
+        atdestination: ['#dcfce7', '#166534']
+    };
+    const poolColor = wp => POOL_COLORS[shortPool(wp).toLowerCase()] || ['#e2e8f0', '#334155'];
+
+    async function fetchDoc(url) {
+        const ctrl = new AbortController();
+        const to = setTimeout(() => ctrl.abort(), 90000);
+        try {
+            const r = await fetch(url, { credentials: 'include', signal: ctrl.signal });
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+            if (doc.querySelector('input[type="password"]')) throw new Error('Rodeo oturumu düşmüş görünüyor (F5 ile giriş yap).');
+            return doc;
+        } catch (e) {
+            throw new Error(e.name === 'AbortError' ? 'Zaman aşımı' : e.message);
+        } finally { clearTimeout(to); }
+    }
+
+    function nextPageUrl(doc, url) {
+        const a = [...doc.querySelectorAll('a[href]')].find(x => /Next/i.test(x.textContent));
+        const href = a && a.getAttribute('href');
+        return href && !/^(#|javascript:)/i.test(href) ? new URL(href, url).href : null;
+    }
+
+    function isHidden(el) {
+        for (let n = el; n && n !== document.body; n = n.parentElement) {
+            if (getComputedStyle(n).display === 'none') return true;
+        }
+        return false;
+    }
+
+    // ---- ExSD kaynağı ----
+    // ExSD sayfasındaysak canlı sayfa; başka bir Rodeo sayfasındaysak ExSD sayfası arka planda çekilir
+    // (en son gidilen ExSD adresi hatırlanır, yoksa varsayılan adres kullanılır).
+    const EXSD_KEY = 'bt_exsd_url';
+    const isExsdPage = () => /\/ExSD/i.test(location.pathname);
+    function rememberExsd() {
+        // Transshipments görünümü hatırlanmasın (yoksa diğer sayfalarda pool verisi Trans sayfasından okunur)
+        if ((new URLSearchParams(location.search).get('shipmentTypes') || '').toUpperCase() === 'TRANSSHIPMENTS') return;
+        try { GM_setValue(EXSD_KEY, { fc: fcName, u: location.href, t: Date.now() }); } catch (e) { /* */ }
+    }
+    async function getPoolSource() {
+        if (isExsdPage()) return { doc: document, base: location.href, live: true };
+        let url = '';
+        try { const s = GM_getValue(EXSD_KEY, null); if (s && s.fc === fcName && s.u) url = s.u; } catch (e) { /* */ }
+        if (!url) url = `${location.origin}/${encodeURIComponent(fcName)}/ExSD?yAxis=WORK_POOL&zAxis=PROCESS_PATH&shipmentTypes=ALL&exSDRange.quickRange=ALL`;
+        const doc = await fetchDoc(url);
+        return { doc, base: url, live: false };
+    }
+
+    // ExSD "Total" tablosundaki aşama -> ItemList linki (tüm aşamalar)
+    function readAllPoolLinks(doc, base) {
+        const first = tr => (tr.cells && tr.cells[0] ? clean(tr.cells[0].textContent) : '');
+        const live = doc === document;
+        for (const tbl of doc.querySelectorAll('table')) {
+            const trs = [...tbl.rows];
+            const fd = trs.findIndex(tr => /^(\([A-Z]\)\s*)?Planned Subtotal$/i.test(first(tr)));
+            if (fd < 0) continue;
+            const found = {};
+            for (const tr of trs.slice(fd + 1)) {
+                const name = first(tr).replace(/^\([A-Z]\)\s*/, '');
+                if (name === 'Total') break;
+                if (!name || /subtotal/i.test(name) || found[name] || (live && isHidden(tr))) continue;
+                const a = tr.cells[1] && tr.cells[1].querySelector('a[href]');
+                if (a) found[name] = new URL(a.getAttribute('href'), base).href;
+            }
+            if (Object.keys(found).length) return found;
+        }
+        return {};
+    }
+
+    // Sadece PickingPicked okunur. Satır yoksa alt pool'ları (PickingPickedInProgress vb.) kullan.
+    function readPoolLinks(doc, base) {
+        const found = readAllPoolLinks(doc, base);
+        const only = {};
+        if (found.PickingPicked) only.PickingPicked = found.PickingPicked;
+        else Object.keys(found).filter(k => /^PickingPicked/.test(k)).forEach(k => { only[k] = found[k]; });
+        return only;
+    }
+
+    function withPathFilter(url, names) {
+        try {
+            const u = new URL(url);
+            u.searchParams.delete('ProcessPath');
+            names.forEach(x => u.searchParams.append('ProcessPath', x));
+            if (!u.searchParams.has('_ProcessPath')) u.searchParams.set('_ProcessPath', 'on');
+            return u.href;
+        } catch (e) { return url; }
+    }
+
+    // PickingPicked taraması: tote listesi (CPT + lokasyon kartları). Her sayfadan sonra yeni tote'lar onNew ile hemen aramaya verilir.
+    // Aynı satırlardan araç kaydı ve batch dwell'i de toplanır.
+    async function scanPool(pool, url, onPage, sink, onNew, dwellMap, vehMap) {
+        let next = withPathFilter(url, PP_NAMES);
+        const seen = new Set();
+        let pages = 0;
+        while (next && !seen.has(next) && pages < MAX_PAGES) {
+            seen.add(next);
+            pages++;
+            onPage(pool, pages);
+            const doc = await fetchDoc(next);
+            const table = doc.querySelector('.result-table');
+            const hr = table && table.querySelector('thead tr');
+            if (!hr) {
+                if (pages === 1) return;
+                throw new Error(`${pool}: ItemList tablosu bulunamadı`);
+            }
+            const h = [...hr.children].map(c => clean(c.textContent));
+            const idx = re => h.findIndex(x => re.test(x));
+            const scanCols = h.map((x, i) => (/scannable id/i.test(x) ? i : -1)).filter(i => i >= 0);
+            if (!scanCols.length) throw new Error('Item List\'te "Scannable ID" sütunu yok. Rodeo Columns bölümünden etkinleştirip sayfayı yenile.');
+            const cShip = h.findIndex(x => /shipment id/i.test(x) && !/outer/i.test(x));
+            const cSku = idx(/^fn ?sku$/i);
+            const cWp = idx(/work pool/i);
+            const cPp = idx(/process path/i);
+            const cCpt = idx(/expected ship/i);
+            const cDwell = idx(/dwell/i);
+            const cBatch = idx(/pick batch/i);
+            const cSid = h.findIndex(x => /^Scannable ID$/i.test(x));
+            const cOut = idx(/outer scannable/i);
+            const cQty = h.findIndex(x => /^Quantity$/i.test(x));
+            const get = (tr, i) => (i >= 0 && tr.children[i] ? clean(tr.children[i].textContent) : '-');
+            const fresh = [];
+
+            for (const tr of table.querySelectorAll('tbody tr')) {
+                if (tr.children.length < h.length) continue;
+                if (cPp >= 0 && !isAllowedPp(get(tr, cPp))) continue;
+                if (vehMap) noteVeh(vehMap, {
+                    outer: cOut >= 0 ? get(tr, cOut) : '', cont: cSid >= 0 ? get(tr, cSid) : '', cptRaw: get(tr, cCpt), pp: get(tr, cPp),
+                    pool: cWp >= 0 ? get(tr, cWp) : pool, qty: cQty >= 0 ? (parseInt(get(tr, cQty).replace(/\D/g, ''), 10) || 1) : 1,
+                    shipId: get(tr, cShip), dwellRaw: cDwell >= 0 ? cleanDwell(get(tr, cDwell)) : '', batch: cBatch >= 0 ? get(tr, cBatch) : ''
+                });
+                if (dwellMap && cBatch >= 0 && cDwell >= 0) noteDwell(dwellMap, get(tr, cBatch), durationMinutes(cleanDwell(get(tr, cDwell))));
+                let tote = '';
+                for (const ci of scanCols) {
+                    const v = clean(tr.children[ci].textContent);
+                    if (TOTE_RE.test(v)) { tote = v; break; }
+                }
+                if (!tote) continue;
+                const item = {
+                    shipId: get(tr, cShip), sku: get(tr, cSku),
+                    workPool: cWp >= 0 ? get(tr, cWp) : pool,
+                    pp: get(tr, cPp), cpt: get(tr, cCpt), dwell: cleanDwell(get(tr, cDwell)), batch: get(tr, cBatch)
+                };
+                const cur = sink.get(tote);
+                const dm = durationMinutes(item.dwell), ct = cptTime(item.cpt);
+                const outerV = cOut >= 0 ? get(tr, cOut) : '';
+                if (!cur) {
+                    sink.set(tote, { scanId: tote, shipId: item.shipId, sku: item.sku, workPool: item.workPool, pp: item.pp,
+                        cptRaw: item.cpt, cptTs: ct, dwellRaw: item.dwell, dwellMin: dm, batch: item.batch, outer: outerV });
+                    fresh.push(tote);
+                } else {
+                    if ((!cur.outer || cur.outer === '-') && outerV && outerV !== '-') cur.outer = outerV;
+                    if (dm < cur.dwellMin) {
+                        cur.dwellMin = dm; cur.dwellRaw = item.dwell;
+                        cur.shipId = item.shipId; cur.sku = item.sku;
+                        cur.workPool = item.workPool; cur.pp = item.pp; cur.batch = item.batch;
+                    }
+                    if (ct < cur.cptTs) { cur.cptTs = ct; cur.cptRaw = item.cpt; }
+                }
+            }
+            if (fresh.length && onNew) onNew(fresh);
+            next = nextPageUrl(doc, next);
+        }
+    }
+
+    // Araç aşamaları (RebinBuffered, Sorted, Packing, Scanned ...): Outer Scannable ID araç olan satırlar + batch dwell'i
+    async function scanVehPool(pool, url, onPage, vehMap, dwellMap) {
+        let next = withPathFilter(url, PP_NAMES);
+        const seen = new Set();
+        let pages = 0;
+        while (next && !seen.has(next) && pages < MAX_PAGES) {
+            seen.add(next);
+            pages++;
+            onPage(pool, pages);
+            const doc = await fetchDoc(next);
+            const table = doc.querySelector('.result-table');
+            const hr = table && table.querySelector('thead tr');
+            if (!hr) {
+                if (pages === 1) return;
+                throw new Error(`${pool}: ItemList tablosu bulunamadı`);
+            }
+            const h = [...hr.children].map(c => clean(c.textContent));
+            const idx = re => h.findIndex(x => re.test(x));
+            const cOut = idx(/outer scannable/i);
+            if (cOut < 0) throw new Error(`${pool}: "Outer Scannable ID" sütunu yok (Rodeo Columns bölümünden etkinleştir)`);
+            const cShip = h.findIndex(x => /shipment id/i.test(x) && !/outer/i.test(x));
+            const cPp = idx(/process path/i), cWp = idx(/work pool/i), cDwell = idx(/dwell/i), cBatch = idx(/pick batch/i);
+            const cCpt = idx(/expected ship/i);
+            const cSid = h.findIndex(x => /^Scannable ID$/i.test(x));
+            const cQty = h.findIndex(x => /^Quantity$/i.test(x));
+            const gv = (tr, i) => (i >= 0 && tr.children[i] ? clean(tr.children[i].textContent) : '');
+            for (const tr of table.querySelectorAll('tbody tr')) {
+                if (tr.children.length < h.length) continue;
+                if (cPp >= 0 && !isAllowedPp(gv(tr, cPp))) continue;
+                if (dwellMap && cBatch >= 0 && cDwell >= 0) noteDwell(dwellMap, gv(tr, cBatch), durationMinutes(cleanDwell(gv(tr, cDwell))));
+                noteVeh(vehMap, {
+                    outer: gv(tr, cOut), cont: gv(tr, cSid), cptRaw: gv(tr, cCpt), pp: gv(tr, cPp), pool: cWp >= 0 ? gv(tr, cWp) : pool,
+                    qty: cQty >= 0 ? (parseInt(gv(tr, cQty).replace(/\D/g, ''), 10) || 1) : 1, shipId: gv(tr, cShip),
+                    dwellRaw: cDwell >= 0 ? cleanDwell(gv(tr, cDwell)) : '', batch: gv(tr, cBatch)
+                });
+            }
+            next = nextPageUrl(doc, next);
+        }
+    }
+
+    function setStatus(msg, err) {
+        const s = document.getElementById(`${ID}-status`);
+        if (s) { s.textContent = msg; s.style.color = err ? '#b00000' : '#b45309'; }
+    }
+
+    const isPanelOpen = () => !!(overlay && overlay.classList.contains('open'));
+
+    // Panel kapatılınca sağa kayarak gizlenir: veriler, tarama ve zamanlayıcılar sayfa yenilenene kadar korunur.
+    function closeModal() {
+        if (overlay) overlay.classList.remove('open');
+        if (dockH) dockH.closed();
+    }
+
+    // Panel her açıldığında tarama otomatik başlar (tarama sürüyorsa veya son tarama 1 dk'dan yeniyse başlamaz)
+    function autoScan() {
+        if (!overlay || scanning) return;
+        if (lastScanEnd && Date.now() - lastScanEnd < AUTO_SCAN_MIN_GAP) return;
+        scan();
+    }
+
+    // Panel sağdan sola kayarak açılır (ilk açılışta oluşturulur)
+    function openModal() {
+        if (overlay) {
+            overlay.classList.add('open');
+            refreshRem();
+            autoScan();
+            return;
+        }
+        overlay = document.createElement('div');
+        overlay.id = `${ID}-overlay`;
+        overlay.innerHTML = `
+            <div id="${ID}-modal">
+                <div id="${ID}-head"><b>📦 Pack Tracking</b><span id="${ID}-timer"></span><span class="sp"></span><button data-act="close" title="Kapat (Esc)">×</button></div>
+                <div id="${ID}-prog"><i></i></div>
+                <div id="${ID}-bar"><div class="bcol">
+                    <div class="row">
+                        <button data-act="scan" title="Panel açılınca tarama kendiliğinden başlar; bu buton yeniden tarar">↻ Yeniden tara</button>
+                        <span id="${ID}-status"></span>
+                    </div>
+                    <div class="row">
+                        <input type="text" id="${ID}-f-q" placeholder="Tote / Shipment / Araç / Batch ara">
+                        <input type="text" id="${ID}-f-loc" placeholder="Lokasyon ile başlar (örn. P-3)">
+                        <select id="${ID}-sort" title="Kart içi sıralama (seçimin hatırlanır)">
+                            <option value="dwellDesc">Sırala: Dwell (uzun → kısa)</option>
+                            <option value="dwellAsc">Sırala: Dwell (kısa → uzun)</option>
+                            <option value="loc">Sırala: Lokasyon</option>
+                        </select>
+                        <select id="${ID}-prio" class="prio" title="Hangi CPT'nin tote'ları önce aransın? Seçince bekleyen kuyruk anında yeniden dizilir. Seçimin sayfa yenilenince de hatırlanır.">
+                            <option value="">🎯 Arama önceliği: en yakın CPT önce (otomatik)</option>
+                        </select>
+                    </div>
+                    <div class="row">
+                        <b>Görünüm</b>
+                        <span class="vbtns" id="${ID}-views">
+                            <button type="button" class="vb active" data-view="" title="Tüm alanları göster">Hepsi</button>
+                            <button type="button" class="vb" data-view="veh" title="Araçlar (reSM, rePOPS, reLARGE, rsXSA90) hangi CPT'ye ait, durumu ve masada süresi">🚚 Araç kartları</button>
+                            <button type="button" class="vb" data-view="cpt" title="Sadece CPT kartları">🕒 CPT kartları</button>
+                            <button type="button" class="vb" data-view="loc" title="Her kat için (P-2-A gibi) tote kartları">📍 Lokasyon kartları</button>
+                            <button type="button" class="vb" data-view="dwell" title="Process path başına tek kart: tote'lar dwell'e göre uzundan kısaya (CPT ayrımı yok)">⏱ Dwell kartları</button>
+                        </span>
+                        <select id="${ID}-zoom" title="Kart yazı boyutu (seçimin hatırlanır)">
+                            <option value="1">Yazı: normal</option>
+                            <option value="1.15">Yazı: büyük</option>
+                            <option value="1.3">Yazı: çok büyük</option>
+                        </select>
+                    </div>
+                </div>
+                <div id="${ID}-sum" class="sumcard"></div>
+            </div>
+                <div id="${ID}-body"><div id="${ID}-msg">Tarama başlıyor…</div></div>
+            </div>`;
+        document.body.appendChild(overlay);
+        // Kayma animasyonunun çalışması için önce kapalı konumda çizilir, sonra açılır
+        void overlay.offsetWidth;
+        overlay.classList.add('open');
+
+        overlay.addEventListener('click', e => {
+            const vb = e.target.closest('[data-view]');
+            if (vb) { setView(vb.dataset.view); return; }
+            const act = e.target.closest('[data-act]')?.dataset.act;
+            if (act === 'close') closeModal();
+            else if (act === 'scan') scan();
+        });
+        overlay.addEventListener('change', e => {
+            const t = e.target;
+            if (t.id === `${ID}-sort`) { sortKey = t.value; idbSet('sortKeyV2', sortKey); renderBody(); }
+            else if (t.id === `${ID}-zoom`) { prefZoom = t.value; idbSet('zoom', prefZoom); overlay.querySelector(`#${ID}-body`).style.zoom = t.value; }
+            else if (t.id === `${ID}-prio`) {
+                prefPrio = t.value;
+                idbSet('prio', prefPrio);
+                prioCpts = t.value ? new Set([t.value]) : new Set();
+                Loc.reprioritize();
+            }
+        });
+        ['q', 'loc'].forEach(k => overlay.querySelector(`#${ID}-f-${k}`).addEventListener('input', applyFilters));
+
+        prefsReady.then(applyPrefsToUi);
+        if (!remTimer) remTimer = setInterval(refreshRem, 30000);
+        autoScan();
+    }
+
+    document.addEventListener('keydown', e => {
+        if (e.key === 'Escape' && isPanelOpen()) closeModal();
+    });
+
+    // Öncelik açılır listesini canlı tote listesinden doldur
+    function refreshPrioSelect() {
+        const sel = overlay && overlay.querySelector(`#${ID}-prio`);
+        if (!sel) return;
+        const map = new Map();
+        for (const r of liveSink.values()) {
+            const e = map.get(r.cptRaw) || { n: 0, ts: r.cptTs };
+            e.n++;
+            map.set(r.cptRaw, e);
+        }
+        const list = [...map.entries()].sort((a, b) => (a[1].ts === b[1].ts ? 0 : a[1].ts < b[1].ts ? -1 : 1));
+        const cur = sel.value || prefPrio;
+        sel.innerHTML = `<option value="">🎯 Arama önceliği: en yakın CPT önce (otomatik)</option>` +
+            list.map(([raw, e]) => `<option value="${esc(raw)}">🎯 Önce: CPT ${esc(fmtCpt(raw))} (${e.n} tote)</option>`).join('');
+        sel.value = map.has(cur) ? cur : '';
+    }
+
+    async function scan() {
+        if (!overlay) return;
+        await prefsReady;
+        const token = ++scanToken;
+        scanning = true;
+        try {
+            await runScan(token);
+        } finally {
+            if (token === scanToken) { scanning = false; lastScanEnd = Date.now(); }
+        }
+    }
+
+    async function runScan(token) {
+        setStatus('ExSD tablosu okunuyor…');
+        let src;
+        try { src = await getPoolSource(); }
+        catch (e) { if (token === scanToken) setStatus('ExSD sayfası okunamadı: ' + e.message, true); return; }
+        if (token !== scanToken || !overlay) return;
+        const allLinks = readAllPoolLinks(src.doc, src.base);
+        const picked = readPoolLinks(src.doc, src.base);
+
+        scanT0 = Date.now(); listMs = null; doneMs = null; listDone = false;
+        stopStopwatch(); stopwatch = setInterval(paintTimer, 200); paintTimer();
+        finalRendered = false;
+        rows = [];
+        rowById = new Map();
+        locList = []; locSecs = []; locSig = '';
+        vbReset();
+        const body = overlay.querySelector(`#${ID}-body`);
+        body.innerHTML = `<div id="${ID}-msg">ItemList okunuyor…</div>`;
+        const sink = new Map();
+        liveSink = sink;
+        prioCpts = prefPrio ? new Set([prefPrio]) : new Set();
+        Loc.setPrio(panelPrio);
+        refreshPrioSelect();
+        const progress = {};
+        const errors = [];
+        const requested = new Set();
+        const dwellMap = new Map();
+        const vehMap = VEH_ON ? new Map() : null;
+        let foundCount = 0;
+        let prioTimer = null;
+        const refreshPrioSoon = () => {
+            if (prioTimer) return;
+            prioTimer = setTimeout(() => { prioTimer = null; if (token === scanToken) refreshPrioSelect(); }, 500);
+        };
+        const onPage = (pool, page) => {
+            if (token !== scanToken) return;
+            progress[pool] = page;
+            setStatus(`Okunuyor: ${Object.entries(progress).map(([k, v]) => `${k} (s.${v})`).join(' · ')} · ${foundCount} tote, aramalar başladı`);
+        };
+        const onNew = totes => {
+            if (token !== scanToken) return;
+            const keys = [];
+            for (const t of totes) {
+                if (requested.has(t)) continue;
+                requested.add(t);
+                keys.push(panelKey(t));
+            }
+            foundCount += keys.length;
+            if (keys.length) Loc.request(keys, true);
+            refreshPrioSoon();
+        };
+
+        // PickingPicked: CPT + lokasyon kartları (aynı satırlardan araç kaydı da alınır)
+        const pq = Object.entries(picked);
+        if (!pq.length) errors.push('ExSD tablosunda PickingPicked satırı yok: CPT / lokasyon kartları boş kalır.');
+        const pw = async () => {
+            for (let e; (e = pq.shift());) {
+                try { await scanPool(e[0], e[1], onPage, sink, onNew, dwellMap, vehMap); }
+                catch (err) { errors.push(`${e[0]}: ${err.message}`); }
+            }
+        };
+        const tasks = Array.from({ length: Math.min(SCAN_CONCURRENCY, pq.length) }, pw);
+        // Araç aşamaları: RebinBuffered + Sort / Induct / Pack / Scan / ProblemSolving / ProcessPartial ...
+        if (vehMap) {
+            const vq = Object.entries(allLinks).filter(([k]) => /^RebinBuffered/i.test(k) || VEH_POOL_RE.test(k));
+            const vw = async () => {
+                for (let e; (e = vq.shift());) {
+                    try { await scanVehPool(e[0], e[1], onPage, vehMap, dwellMap); }
+                    catch (err) { errors.push(err.message); }
+                }
+            };
+            tasks.push(...Array.from({ length: Math.min(VEH_SCAN_CONCURRENCY, vq.length) }, vw));
+        }
+        await Promise.all(tasks);
+        if (token !== scanToken || !overlay) return;
+        bufDwell = dwellMap;
+        bufVeh = vehMap || new Map();
+        listMs = Date.now() - scanT0; listDone = true; paintTimer();
+        refreshPrioSelect();
+        Loc.reprioritize();
+
+        if (!sink.size && !bufVeh.size) {
+            doneMs = listMs; stopStopwatch(); paintTimer();
+            body.innerHTML = `<div id="${ID}-msg" class="${errors.length ? 'err' : ''}">${esc(errors[0] || 'Seçilen aşamalarda tote veya araç bulunamadı.')}</div>`;
+            setStatus('');
+            return;
+        }
+
+        rows = [...sink.values()];
+        rowById = new Map();
+        rows.forEach(r => rowById.set(panelKey(r.scanId), r));
+        buildTable(errors);
+        updateSummary();
+    }
+
+    // ---- kartlar ----
+    function buildTable(errors) {
+        const body = overlay.querySelector(`#${ID}-body`);
+        body.innerHTML = `${errors.length ? `<div id="${ID}-msg" class="err">${esc(errors.join(' | '))}</div>` : ''}<div id="${ID}-vehs"></div><div id="${ID}-cards"></div><div id="${ID}-locs"></div><div id="${ID}-dwells"></div>`;
+        for (const r of rows) {
+            const tr = document.createElement('tr');
+            tr.innerHTML = '<td class="tote"></td><td class="loc"></td><td class="st"></td><td class="dw"></td>';
+            r.tr = tr;
+            r.ltrs = [];
+            r.dtrs = [];
+            r.visible = true;
+            renderStatic(r);
+            paintRow(r);
+        }
+        locSig = '';
+        renderBody();
+    }
+
+    function renderStatic(r) {
+        const c = r.tr.cells;
+        c[0].textContent = r.scanId;
+        c[0].title = `Shipment: ${r.shipId}`;
+        const [sbg, sfg] = poolColor(r.workPool);
+        c[2].innerHTML = `<span class="chip" style="background:${sbg};color:${sfg}">${esc(shortPool(r.workPool))}</span>`;
+        c[2].title = r.workPool;
+        c[3].textContent = r.dwellRaw;
+    }
+
+    function paintRow(r) {
+        if (!r.tr) return;
+        const res = Loc.get(panelKey(r.scanId));
+        r.res = res;
+        paintLocCell(r.tr, res);
+        if (r.ltrs) r.ltrs.forEach(t => paintLocCell(t, res));
+        if (r.dtrs) r.dtrs.forEach(t => paintLocCell(t, res));
+    }
+
+    function paintLocCell(tr, res) {
+        const c = tr.cells;
+        c[1].innerHTML = `<span class="badge ${locClass(res)}">${esc(locText(res))}</span>`;
+        c[1].title = locTitle(res);
+    }
+
+    function makeLocTr(r) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = '<td class="tote"></td><td class="loc"></td><td class="st"></td><td class="dw"></td>';
+        const c = tr.cells;
+        c[0].innerHTML = `${esc(r.scanId)}<span class="tcpt" data-ts="${r.cptTs}">CPT ${esc(fmtCpt(r.cptRaw))}</span>`;
+        c[0].title = `Shipment: ${r.shipId}\nProcess Path: ${r.pp}\nCPT: ${r.cptRaw}`;
+        const [sbg, sfg] = poolColor(r.workPool);
+        c[2].innerHTML = `<span class="chip" style="background:${sbg};color:${sfg}">${esc(shortPool(r.workPool))}</span>`;
+        c[2].title = r.workPool;
+        c[3].textContent = r.dwellRaw;
+        paintLocCell(tr, Loc.get(panelKey(r.scanId)));
+        return tr;
+    }
+
+    function makeAreaTitle(text) {
+        const t = document.createElement('div');
+        t.className = 'at';
+        t.textContent = text;
+        return t;
+    }
+    function makeSection(pp, cardEls) {
+        const [, fg] = pp ? ppColor(pp) : ['', '#334155'];
+        const sec = document.createElement('div');
+        sec.className = 'sec';
+        const head = document.createElement('div');
+        head.className = 'sh';
+        head.style.background = fg;
+        head.innerHTML = `<b>${esc(pp ? shortPp(pp) : 'Diğer')}</b><span>${cardEls.length} CPT kartı</span>`;
+        const grid = document.createElement('div');
+        grid.className = 'grid';
+        cardEls.forEach(c => grid.appendChild(c));
+        sec.appendChild(head);
+        sec.appendChild(grid);
+        secList.push({ el: sec, cards: cardEls });
+        return sec;
+    }
+    function groupByPp(items) {
+        const m = new Map();
+        for (const it of items) {
+            const k = ppKey(it.pp) || '-';
+            if (!m.has(k)) m.set(k, { pp: it.pp, cards: [] });
+            m.get(k).cards.push(it.card);
+        }
+        return [...m.values()];
+    }
+
+    // ==============================================================
+    // ARAÇ KARTLARI: araç (Outer Scannable ID: reSM024, rePOPSW03, rsXSA9017=reSM017 ...) -> CPT.
+    // Bölümler CPT'ye göre (en erken CPT önce); araç, içindeki en erken CPT'nin bölümünde yer alır.
+    // Araçta birden fazla CPT varsa kart kırmızı çerçeve + "⚠ N CPT" ile işaretlenir, farklı CPT satırları kırmızı yazılır.
+    // ==============================================================
+    // ---- ARAÇ BATCH ARAMASI (Rodeo Search, arka planda) ----
+    // Sonuç: batch -> { state: 'wait'|'ok'|'err', pools: Map(workPool -> { qty, rows, ships:Set }), qty, rows, total, partial, msg, t }
+    const VB = { res: new Map(), els: new Map(), blocks: [], btns: [], q: [], running: 0, gen: 0, titleEl: null, vinfo: [], sumEl: null, sumT: null };
+    let vehStFilter = null;   // { st, sec } : özet kutusuna tıklanınca sadece o durumdaki araçlar
+    const batchSearchUrl = b => `${location.origin}/${encodeURIComponent(fcName)}/Search?searchKey=${encodeURIComponent(b)}`;
+    const WP_ORDER = [/NotYetPicked/i, /^PickingPicked/i, /^Picking/i, /^Rebin/i, /^Sort/i, /^Induct/i, /^Pack/i, /^Scan/i, /Manifest/i, /Slam|Ship|Load|Stag/i, /Problem/i];
+    const wpRank = wp => { const i = WP_ORDER.findIndex(re => re.test(wp)); return i < 0 ? WP_ORDER.length : i; };
+    const wpColor = wp => (/NotYetPicked/i.test(wp) ? ['#fee2e2', '#991b1b']
+        : /^PickingPicked/i.test(wp) ? ['#fef3c7', '#92400e']
+        : /^Rebin/i.test(wp) ? ['#fce7f3', '#9d174d']
+        : /^Sort/i.test(wp) ? ['#dcfce7', '#166534']
+        : /^Pack/i.test(wp) ? ['#dbeafe', '#1e40af']
+        : /Manifest/i.test(wp) ? ['#6d28d9', '#ffffff']
+        : /^Scan|Slam|Ship|Load|Stag/i.test(wp) ? ['#e0e7ff', '#3730a3']
+        : /Problem/i.test(wp) ? ['#fecaca', '#7f1d1d']
+        : ['#e2e8f0', '#334155']);
+
+    // Rodeo arama sonuç sayfasındaki tabloyu oku (başlıkta "Work Pool" olan tablo; satır başındaki başlıksız hücreler için sağdan hizalanır)
+    function parseBatchSearch(doc, batch) {
+        let table = doc.querySelector('.result-table');
+        let hr = table && table.querySelector('thead tr');
+        const hasWp = r => [...r.children].some(c => /work pool/i.test(clean(c.textContent)));
+        if (!hr || !hasWp(hr)) {
+            table = null; hr = null;
+            for (const t of doc.querySelectorAll('table')) {
+                const r = [...t.rows].find(hasWp);
+                if (r) { table = t; hr = r; }   // en içteki (sonuncu) tablo kalır
+            }
+        }
+        if (!table || !hr) return null;
+        const h = [...hr.children].map(c => clean(c.textContent).replace(/[↕↑↓▲▼]/g, '').trim());
+        const ix = re => h.findIndex(x => re.test(x));
+        const cWp = ix(/work pool/i), cQty = ix(/^quantity/i), cB = ix(/pick batch/i), cDw = ix(/dwell/i);
+        const cShip = h.findIndex(x => /shipment id/i.test(x) && !/outer/i.test(x));
+        if (cWp < 0) return null;
+        const out = [];
+        for (const tr of table.querySelectorAll('tr')) {
+            if (tr === hr || tr.closest('thead') || tr.querySelector('th')) continue;
+            if (tr.closest('table') !== table) continue;
+            const cells = [...tr.children];
+            if (cells.length < Math.min(3, h.length)) continue;
+            const off = Math.max(0, cells.length - h.length);
+            const g = i => (i >= 0 && cells[i + off] ? clean(cells[i + off].textContent) : '');
+            const b = g(cB);
+            if (cB >= 0 && b && b !== '-' && normB(b) !== normB(batch)) continue;
+            const wp = g(cWp);
+            if (!wp) continue;
+            const dm = cDw >= 0 ? durationMinutes(cleanDwell(g(cDw))) : Infinity;
+            out.push({ wp, qty: cQty >= 0 ? (parseInt(g(cQty).replace(/\D/g, ''), 10) || 1) : 1, ship: g(cShip), dwellMin: Number.isFinite(dm) ? dm : null });
+        }
+        return out;
+    }
+
+    async function searchBatch(batch) {
+        let next = batchSearchUrl(batch);
+        const seen = new Set();
+        let pages = 0;
+        const res = { pools: new Map(), qty: 0, rows: 0, total: null, partial: false };
+        while (next && !seen.has(next) && pages < MAX_PAGES) {
+            seen.add(next);
+            pages++;
+            const doc = await fetchDoc(next);
+            if (pages === 1) {
+                const m = (doc.body ? doc.body.textContent : '').match(/Showing\s+[\d,]+\s*-\s*[\d,]+\s+of\s+([\d,]+)\s+results?/i);
+                if (m) res.total = parseInt(m[1].replace(/,/g, ''), 10);
+                if (res.total === 0) break;
+            }
+            const rows = parseBatchSearch(doc, batch);
+            if (!rows) {
+                if (pages === 1) throw new Error(res.total == null ? 'Rodeo\'dan beklenmeyen sayfa geldi (oturum kapalı olabilir)' : 'Sonuç tablosunda Work Pool sütunu yok');
+                break;
+            }
+            for (const r of rows) {
+                let e = res.pools.get(r.wp);
+                if (!e) { e = { qty: 0, rows: 0, ships: new Set(), dMax: null, dMin: null }; res.pools.set(r.wp, e); }
+                e.qty += r.qty; e.rows++;
+                if (r.ship && r.ship !== '-') e.ships.add(r.ship);
+                if (r.dwellMin != null && (e.dMax == null || r.dwellMin > e.dMax)) e.dMax = r.dwellMin;
+                if (r.dwellMin != null && (e.dMin == null || r.dwellMin < e.dMin)) e.dMin = r.dwellMin;
+                res.qty += r.qty; res.rows++;
+            }
+            next = nextPageUrl(doc, next);
+        }
+        if (next && !seen.has(next)) res.partial = true;
+        return res;
+    }
+
+    function vbReset() {
+        VB.gen++;
+        VB.res = new Map();
+        VB.q.length = 0;
+    }
+
+    function vbRequest(batches, force) {
+        if (!VEH_BATCH_ON) return;
+        for (const b of batches) {
+            if (!b || b === '-') continue;
+            const r = VB.res.get(b);
+            if (!force && r && (r.state === 'wait' || (r.state === 'ok' && Date.now() - r.t < VEH_BATCH_TTL))) continue;
+            if (r && r.state === 'wait' && VB.q.includes(b)) continue;
+            VB.res.set(b, { state: 'wait' });
+            if (!VB.q.includes(b)) VB.q.push(b);
+            vbPaint(b);
+        }
+        vbPump();
+    }
+
+    function vbPump() {
+        while (VB.running < VEH_BATCH_CONC && VB.q.length) {
+            const b = VB.q.shift();
+            const gen = VB.gen;
+            VB.running++;
+            searchBatch(b).then(
+                r => { if (gen === VB.gen) VB.res.set(b, Object.assign({ state: 'ok', t: Date.now() }, r)); },
+                e => { if (gen === VB.gen) VB.res.set(b, { state: 'err', msg: (e && e.message) || String(e), t: Date.now() }); }
+            ).finally(() => {
+                VB.running--;
+                if (gen === VB.gen) { vbPaint(b); vbProgress(); updateSummary(); }
+                vbPump();
+            });
+        }
+        vbProgress();
+    }
+
+    function vbProgress() {
+        vehSummarySoon();
+        // Yenile butonları: kendi batch'lerinden aranan varsa "Yenileniyor x/y"
+        for (const bt of VB.btns) {
+            const n = bt.batches.length;
+            const done = bt.batches.filter(b => { const r = VB.res.get(b); return r && r.state !== 'wait'; }).length;
+            const busy = done < n;
+            bt.el.disabled = busy || !n;
+            bt.el.textContent = busy ? `⏳ Yenileniyor ${done}/${n}` : '↻ Yenile';
+        }
+        if (!VB.titleEl) return;
+        const all = [...VB.els.keys()];
+        if (!all.length) { VB.titleEl.textContent = ''; return; }
+        const done = all.filter(b => { const r = VB.res.get(b); return r && r.state !== 'wait'; }).length;
+        const err = all.filter(b => { const r = VB.res.get(b); return r && r.state === 'err'; }).length;
+        VB.titleEl.textContent = (done < all.length
+            ? ` · 🔎 Batch araması ${done}/${all.length}…`
+            : ` · 🔎 ${all.length} batch arandı${err ? ` (⚠ ${err} hata)` : ''}`);
+    }
+
+    // Batch'in en uzun dwell'i: taramada okunan tüm aşamalar (buffer kartlarındaki gibi) + Rodeo aramasındaki tüm work pool'lar
+    function batchMaxDwell(b) {
+        let m = bufDwell.has(normB(b)) ? bufDwell.get(normB(b)) : null;
+        const r = VB.res.get(b);
+        if (r && r.state === 'ok') r.pools.forEach(e => { if (e.dMax != null && (m == null || e.dMax > m)) m = e.dMax; });
+        return m;
+    }
+
+    // ARAÇ DURUMU: aracın batch'lerinin Rodeo aramasındaki work pool'larından (öncelik sırasıyla)
+    //   PROBLEM      : en az 1 ProblemSolving
+    //   MASADA       : en az 1 ManifestPending veya Scanned / Packing
+    //   REBİNLENİYOR : RebinBuffered var
+    //   HAZIR        : her şey Sorted
+    //   (hiçbiri değilse) TOPLANIYOR: NotYetPicked / Picking... var · DİĞER: başka work pool'lar
+    // MASADA SÜRESİ: ManifestPending'in en uzun dwell'i (ilk ManifestPending'e düşen ürün);
+    //   ManifestPending yoksa Scanned / Packing'in en uzun dwell'i.
+    const MANIFEST_RE = /ManifestPending/i;
+    const SCANPACK_RE = /^(Scan|Pack)/i;
+    const VST = {
+        problem: ['⚠ PROBLEM', '#dc2626'], desk: ['🧑‍💼 MASADA', '#6d28d9'], rebin: ['🔄 REBİNLENİYOR', '#db2777'],
+        ready: ['✅ HAZIR', '#16a34a'], pick: ['⏳ TOPLANIYOR', '#ea580c'], other: ['❔ DİĞER', '#475569'],
+        wait: ['Rodeo\'da aranıyor…', '#94a3b8'], err: ['Rodeo okunamadı', '#94a3b8'], nobatch: ['Batch ID yok', '#94a3b8']
+    };
+    function vehStatus(batches) {
+        const agg = new Map();
+        let wait = 0, ok = 0, err = 0;
+        for (const b of batches) {
+            const r = VB.res.get(b);
+            if (!r || r.state === 'wait') { wait++; continue; }
+            if (r.state !== 'ok') { err++; continue; }
+            ok++;
+            r.pools.forEach((e, wp) => {
+                let a = agg.get(wp);
+                if (!a) { a = { qty: 0, dMax: null, dMin: null }; agg.set(wp, a); }
+                a.qty += e.qty;
+                if (e.dMax != null && (a.dMax == null || e.dMax > a.dMax)) a.dMax = e.dMax;
+                if (e.dMin != null && (a.dMin == null || e.dMin < a.dMin)) a.dMin = e.dMin;
+            });
+        }
+        const keys = [...agg.keys()];
+        const has = re => keys.some(k => re.test(k));
+        const maxOf = re => { let m = null; agg.forEach((a, k) => { if (re.test(k) && a.dMax != null && (m == null || a.dMax > m)) m = a.dMax; }); return m; };
+        const mp = has(MANIFEST_RE), sp = has(SCANPACK_RE);
+        let deskMin = null, deskSrc = '';
+        if (mp) { deskMin = maxOf(MANIFEST_RE); deskSrc = 'ManifestPending'; }
+        if (deskMin == null && sp) { deskMin = maxOf(SCANPACK_RE); deskSrc = keys.filter(k => SCANPACK_RE.test(k)).map(shortPool).join(' / '); }
+        let key;
+        if (!batches.length) key = 'nobatch';
+        else if (!ok) key = wait ? 'wait' : 'err';
+        else if (has(/ProblemSolving/i)) key = 'problem';
+        else if (mp || sp) key = 'desk';
+        else if (has(/^RebinBuffered/i)) key = 'rebin';
+        else if (keys.length && keys.every(k => /^Sorted/i.test(k))) key = 'ready';
+        else if (has(/NotYetPicked|^Picking/i)) key = 'pick';
+        else key = 'other';
+        // HAZIR süresi: Sorted'daki EN KISA dwell = son ürün Sorted'a düştüğünden (araç tamamen hazır olduğundan) beri geçen süre
+        let readyMin = null;
+        if (key === 'ready') agg.forEach((a, k) => { if (/^Sorted/i.test(k) && a.dMin != null && (readyMin == null || a.dMin < readyMin)) readyMin = a.dMin; });
+        return { key, deskMin, deskSrc, readyMin, onDesk: mp || sp, wait, ok, err, n: batches.length, agg };
+    }
+    // DURUM kutusunun içeriği
+    function statusBoxHtml(st) {
+        const [label] = VST[st.key];
+        let h = `<span class="stv">${esc(label)}</span>`;
+        if (st.key === 'ready' && st.readyMin != null) h += `<span class="stt">${esc(fmtMin(st.readyMin))}<i>süredir hazır</i></span>`;
+        if (st.onDesk) {
+            h += st.deskMin != null
+                ? `<span class="stt">${st.key === 'desk' ? '' : 'Masada '}${esc(fmtMin(st.deskMin))}<i>süredir masada (${esc(st.deskSrc)})</i></span>`
+                : '<span class="stn">masada, süre okunamadı (Dwell Time sütunu yok)</span>';
+        }
+        if (st.key !== 'wait' && st.wait) h += `<span class="stn">(${st.wait} batch hâlâ aranıyor)</span>`;
+        if (st.err && st.ok) h += `<span class="stn">(⚠ ${st.err} batch okunamadı)</span>`;
+        return h;
+    }
+    const DESK_TIP = "DURUM: PROBLEM (ProblemSolving var) > MASADA (ManifestPending / Scanned / Packing var) > REBİNLENİYOR (RebinBuffered var) > HAZIR (hepsi Sorted).\nMasada süresi: ManifestPending'in en uzun dwell'i; ManifestPending yoksa Scanned / Packing'in en uzun dwell'i.\nHazır süresi: Sorted'daki en kısa dwell (son ürün Sorted'a düştüğünden beri).";
+
+    // Bir batch satırını (araç kartı içinde) çiz
+    function vbPoolsHtml(r) {
+        if (!r || r.state === 'wait') return '<span class="vbw">Rodeo\'da aranıyor…</span>';
+        if (r.state === 'err') return `<span class="vbe">⚠ ${esc(r.msg)}</span>`;
+        if (!r.pools.size) return '<span class="vbw">Rodeo\'da kayıt bulunamadı</span>';
+        const pools = [...r.pools.entries()].sort((a, c) => (wpRank(a[0]) - wpRank(c[0])) || a[0].localeCompare(c[0]));
+        return pools.map(([wp, e]) => {
+            const [bg, fg] = wpColor(wp);
+            const tip = `${wp}: ${e.qty} ürün · ${e.rows} satır · ${e.ships.size} shipment${e.dMax != null ? ' · en uzun dwell ' + fmtMin(e.dMax) : ''}`;
+            return `<span class="wpc${/NotYetPicked/i.test(wp) ? ' nyp' : ''}" style="background:${bg};color:${fg}" title="${esc(tip)}">${esc(shortPool(wp))}<b>${e.qty}</b></span>`;
+        }).join('') + `<span class="vbt" title="Batch'in Rodeo'daki toplam ürün adedi${r.partial ? ' (sayfa sınırı nedeniyle eksik)' : ''}">Σ ${r.qty}${r.partial ? '+' : ''}</span>`;
+    }
+
+    function vbRowHtml(b, inVeh, single) {
+        const r = VB.res.get(b);
+        if (single) return `<div class="vl2"><small title="Batch ${esc(b)} Rodeo'da aranır: batch'in TÜM ürünleri hangi work pool'da">Rodeo work pool:</small>${vbPoolsHtml(r)}</div>`;
+        const st = vehStatus([b]);
+        let l1 = `<a class="vbid" href="${esc(batchSearchUrl(b))}" target="_blank" rel="noopener" title="Rodeo'da aç">Batch ${esc(b)}</a>` +
+            `<span class="kv" title="Bu batch'in bu araçtaki ürün adedi"><small>Bu araçta</small>${inVeh} ürün</span>`;
+        if (r && r.state === 'ok') l1 += `<span class="kv sk" style="background:${VST[st.key][1]}" title="${esc(DESK_TIP)}">${esc(VST[st.key][0])}</span>`;
+        if (st.deskMin != null) l1 += `<span class="kv desk" title="${esc(DESK_TIP)}"><small>Masada</small>${esc(fmtMin(st.deskMin))}</span>`;
+        const l2 = vbPoolsHtml(r);
+        return `<div class="vl1">${l1}</div><div class="vl2">${l2}</div>`;
+    }
+
+    function vbBlockSum(blk) {
+        let ok = 0, nyp = 0, nypB = 0, pick = 0, err = 0;
+        for (const b of blk.batches) {
+            const r = VB.res.get(b);
+            if (!r || r.state === 'wait') continue;
+            if (r.state === 'err') { err++; continue; }
+            ok++;
+            let n = 0;
+            r.pools.forEach((e, wp) => { if (/NotYetPicked/i.test(wp)) n += e.qty; else if (/^PickingPicked/i.test(wp)) pick += e.qty; });
+            if (n) { nyp += n; nypB++; }
+        }
+        const tot = blk.batches.length;
+        const waitN = tot - ok - err;
+        const parts = [];
+        if (waitN) parts.push(`🔎 Rodeo'da aranıyor ${ok + err}/${tot}`);
+        if (err) parts.push(`<span class="y">⚠ ${err} batch okunamadı</span>`);
+        if (nyp) parts.push(`<span class="y">⏳ ${nyp} ürün toplanmadı${tot > 1 ? ` (${nypB} batch)` : ''}</span>`);
+        if (pick) parts.push(`<span class="k">📥 ${pick} ürün PickingPicked</span>`);
+        const h = parts.join(' · ');
+        if (blk.headEl) blk.headEl.style.display = (blk.single && !h) ? 'none' : '';
+        blk.sumEl.innerHTML = h;
+        if (blk.mxEl) {
+            let m = blk.localMax;
+            for (const b of blk.batches) { const d = batchMaxDwell(b); if (d != null && (m == null || d > m)) m = d; }
+            blk.mxEl.innerHTML = m != null ? esc(fmtMin(m)) : '–';
+        }
+        if (blk.stEl) {
+            const st = vehStatus(blk.batches);
+            blk.stKey = st.key;
+            blk.stEl.className = 'vf st s-' + st.key;
+            blk.stEl.innerHTML = statusBoxHtml(st);
+        }
+    }
+
+    function vbPaint(b) {
+        for (const x of VB.els.get(b) || []) x.el.innerHTML = vbRowHtml(b, x.inVeh, x.single);
+        for (const blk of VB.blocks) if (blk.batches.includes(b)) vbBlockSum(blk);
+    }
+
+    function vbButton(batches, title) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'vrb';
+        btn.textContent = '↻ Yenile';
+        btn.title = title;
+        const list = [...new Set(batches)];
+        btn.addEventListener('click', e => { e.stopPropagation(); vbRequest(list, true); });
+        VB.btns.push({ el: btn, batches: list });
+        return btn;
+    }
+
+    // ---- ARAÇ DURUM ÖZETİ ----
+    const VSUM_MAIN = ['problem', 'rebin', 'ready', 'desk'];
+    const VSUM_EXTRA = ['pick', 'other', 'wait', 'err', 'nobatch'];
+    const VSUM_HINT = {
+        problem: 'En az 1 ProblemSolving', desk: 'ManifestPending / Scanned / Packing var', rebin: 'RebinBuffered var',
+        ready: 'Hepsi Sorted', pick: 'NotYetPicked / Picking var', other: 'Başka work pool', wait: "Rodeo'da batch araması sürüyor",
+        err: 'Rodeo okunamadı', nobatch: 'Araçta batch ID okunamadı'
+    };
+    const stOf = vi => vehStatus(vi.batches);
+    function vehSummarySoon() {
+        if (VB.sumT) return;
+        VB.sumT = setTimeout(() => { VB.sumT = null; paintVehSummary(); if (vehStFilter) applyVehFilter(); }, 150);
+    }
+    function vehFilterMatch(vi, st) {
+        if (!vehStFilter) return true;
+        return st.key === vehStFilter.st && (!vehStFilter.sec || vi.sec === vehStFilter.sec);
+    }
+    // Araç kartlarına arama + durum filtresini uygula
+    function applyVehFilter() {
+        if (!overlay) return;
+        const q = overlay.querySelector(`#${ID}-f-q`).value.toLowerCase().trim();
+        for (const g of vehList) {
+            const ok = (!q || g.hay.includes(q)) && (!g.vi || vehFilterMatch(g.vi, stOf(g.vi)));
+            g.el.style.display = ok ? '' : 'none';
+        }
+        for (const sec of vehSecs) sec.el.style.display = sec.cards.some(c => c.style.display !== 'none') ? '' : 'none';
+    }
+    function paintVehSummary() {
+        const el = VB.sumEl;
+        if (!el || !el.isConnected) return;
+        if (!VB.vinfo.length) { el.innerHTML = ''; return; }
+        const nat = (a, b) => String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' });
+        const groups = new Map();
+        const tot = {};
+        const allDesk = [], allReady = [];
+        for (const vi of VB.vinfo) {
+            const st = stOf(vi);
+            tot[st.key] = (tot[st.key] || 0) + 1;
+            if (st.key === 'desk' && st.deskMin != null) allDesk.push(st.deskMin);
+            if (st.key === 'ready' && st.readyMin != null) allReady.push(st.readyMin);
+            let g = groups.get(vi.sec);
+            if (!g) { g = { sec: vi.sec, label: vi.secLabel, order: vi.secOrder, pops: vi.pops, list: [] }; groups.set(vi.sec, g); }
+            g.list.push({ vi, st });
+        }
+        const keysWith = c => [...VSUM_MAIN, ...VSUM_EXTRA.filter(k => c[k])];
+        const fs = vehStFilter;
+        let html = `<div class="vst"><b>Toplam ${VB.vinfo.length} araç</b>` +
+            keysWith(tot).filter(k => tot[k]).map(k => `<span class="sc${fs && fs.st === k && !fs.sec ? ' sel' : ''}" style="background:${VST[k][1]}" data-vst="${k}" data-vsec="" title="${esc(VSUM_HINT[k])} · tıkla: tüm CPT'lerde sadece bu durumdakiler">${esc(VST[k][0])} ${tot[k]}</span>`).join('') +
+            (fs ? '<span class="clr" data-vclr="1" title="Durum filtresini kaldır">✕ Filtreyi kaldır</span>' : '') +
+            `<small>kutuya tıklayınca sadece o araçlar gösterilir, tekrar tıklayınca hepsi · araç adına tıklayınca kartına gider</small></div>`;
+        // Ortalama süreler: TÜM araçlar için tek değer (CPT ayrımı yok)
+        const avgBox = (arr, k, word) => {
+            if (!arr.length) return '';
+            const avg = arr.reduce((a, b) => a + b, 0) / arr.length;
+            return `<span class="avgc" style="border-color:${VST[k][1]};color:${VST[k][1]}" title="${arr.length} aracın ortalaması (tüm CPT'ler)">${esc(VST[k][0])} · ort. ${word}: <b>${esc(fmtMin(avg))}</b><small>en uzun ${esc(fmtMin(Math.max(...arr)))} · ${arr.length} araç</small></span>`;
+        };
+        const avgHtml = avgBox(allReady, 'ready', 'hazır bekleme') + avgBox(allDesk, 'desk', 'masada');
+        if (avgHtml) html += `<div class="vst vavg"><b>Tüm araçlar</b>${avgHtml}</div>`;
+        const ents = [...groups.values()].sort((a, b) => (a.order === b.order ? 0 : a.order < b.order ? -1 : 1));
+        for (const g of ents) {
+            const c = {};
+            g.list.forEach(x => { c[x.st.key] = (c[x.st.key] || 0) + 1; });
+            const items = g.list.reduce((n, x) => n + (x.vi.qty || 0), 0);
+            const col = g.pops ? '#7c2d12' : '#334155';
+            html += `<div class="vsp" style="border-color:${col}">` +
+                `<div class="vsh" style="background:${col}"><b>${esc(g.label)}</b><span>${g.list.length} araç · ${items} ürün · ` +
+                VSUM_MAIN.map(k => `${esc(VST[k][0].split(' ')[0])} ${c[k] || 0}`).join(' · ') + `</span></div><div class="vsg">`;
+            for (const k of keysWith(c)) {
+                const list = g.list.filter(x => x.st.key === k);
+                const qty = list.reduce((n, x) => n + (x.vi.qty || 0), 0);
+                // Kutudaki araç süresi: HAZIR -> hazır bekleme, diğerleri -> masada süresi
+                const tOf = x => (k === 'ready' ? x.st.readyMin : x.st.deskMin);
+                const tWord = k === 'ready' ? 'hazır bekleme' : 'masada';
+                list.sort((a, b) => ((tOf(b) == null ? -1 : tOf(b)) - (tOf(a) == null ? -1 : tOf(a))) || nat(a.vi.name, b.vi.name));
+                const color = VST[k][1];
+                const sel = fs && fs.st === k && fs.sec === g.sec;
+                const meta = !list.length ? '' : `<span>toplam ${qty} ürün</span>`;
+                const names = list.map(x => `<span data-vname="${esc(x.vi.name)}" title="${esc(x.vi.name)} · ${x.vi.qty} ürün${tOf(x) != null ? ` · ${tWord} ${fmtMin(tOf(x))}` : ''} · kartına git">${esc(x.vi.name)}${tOf(x) != null ? `<i style="color:${color}">${esc(fmtMin(tOf(x)))}</i>` : ''}</span>`).join('');
+                html += `<div class="bx${list.length ? '' : ' emp'}${sel ? ' sel' : ''}" data-vst="${k}" data-vsec="${esc(g.sec)}" title="${esc(VSUM_HINT[k])}" style="border-color:${color};background:color-mix(in srgb, ${color} 7%, #fff)">` +
+                    `<div class="bt" style="color:${color}">${esc(VST[k][0])}<span class="bnum">${list.length}<small>araç</small></span></div>` +
+                    (meta ? `<div class="bm">${meta}</div>` : '') +
+                    (names ? `<div class="bnames">${names}</div>` : '<div class="bnone">—</div>') + '</div>';
+            }
+            html += '</div></div>';
+        }
+        el.innerHTML = html;
+    }
+    function onVehSummaryClick(e) {
+        const nm = e.target.closest('[data-vname]');
+        if (nm) {
+            e.stopPropagation();
+            const g = vehList.find(x => x.vi && x.vi.name === nm.dataset.vname);
+            if (g) {
+                if (g.el.style.display === 'none') { vehStFilter = null; applyVehFilter(); paintVehSummary(); }
+                g.el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                g.el.classList.add('flash');
+                setTimeout(() => g.el.classList.remove('flash'), 1600);
+            }
+            return;
+        }
+        if (e.target.closest('[data-vclr]')) { vehStFilter = null; applyVehFilter(); paintVehSummary(); return; }
+        const b = e.target.closest('[data-vst]');
+        if (!b) return;
+        const f = { st: b.dataset.vst, sec: b.dataset.vsec || '' };
+        vehStFilter = vehStFilter && vehStFilter.st === f.st && vehStFilter.sec === f.sec ? null : f;
+        applyVehFilter();
+        paintVehSummary();
+    }
+
+    function buildVehCards() {
+        const wrap = overlay && overlay.querySelector(`#${ID}-vehs`);
+        if (!wrap) return;
+        vehList = [];
+        vehSecs = [];
+        VB.els = new Map();
+        VB.blocks = [];
+        VB.titleEl = null;
+        VB.vinfo = [];
+        VB.sumEl = null;
+        VB.btns = [];
+        wrap.textContent = '';
+        if (!bufVeh || !bufVeh.size) return;
+        const nat = (a, b) => String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' });
+
+        const vehs = [];
+        for (const v of bufVeh.values()) {
+            const cpts = new Map();      // cptRaw -> { ts, qty }
+            const conts = new Map();     // konteyner + CPT -> satır
+            const ships = new Set(), pps = new Set(), pools = new Set();
+            const bq = new Map();        // batch -> araçtaki adet
+            let qty = 0, dMax = null;
+            for (const r of v.recs) {
+                const bt = clean(r.batch);
+                if (bt && bt !== '-') bq.set(bt, (bq.get(bt) || 0) + (r.qty || 1));
+                const raw = r.cptRaw && r.cptRaw !== '-' ? r.cptRaw : '';
+                const c = cpts.get(raw) || { ts: r.cptTs, qty: 0 };
+                c.qty += r.qty || 1;
+                cpts.set(raw, c);
+                const cont = clean(r.cont) && clean(r.cont) !== '-' && clean(r.cont) !== r.veh ? clean(r.cont) : r.veh;
+                const ck = cont + '||' + raw;
+                let e = conts.get(ck);
+                if (!e) { e = { cont, cptRaw: raw, cptTs: r.cptTs, pools: new Set(), qty: 0, ships: new Set(), dMax: null, batches: new Set() }; conts.set(ck, e); }
+                e.qty += r.qty || 1;
+                if (bt && bt !== '-') e.batches.add(bt);
+                if (r.pool) e.pools.add(r.pool);
+                if (clean(r.shipId) && r.shipId !== '-') { e.ships.add(clean(r.shipId)); ships.add(clean(r.shipId)); }
+                if (r.dwellMin != null && (e.dMax == null || r.dwellMin > e.dMax)) e.dMax = r.dwellMin;
+                if (r.dwellMin != null && (dMax == null || r.dwellMin > dMax)) dMax = r.dwellMin;
+                if (r.pp && r.pp !== '-') pps.add(r.pp);
+                if (r.pool) pools.add(r.pool);
+                qty += r.qty || 1;
+            }
+            const cptArr = [...cpts.entries()].sort((a, b) => (a[1].ts === b[1].ts ? 0 : a[1].ts < b[1].ts ? -1 : 1));
+            const [mainRaw, mainC] = cptArr[0] || ['', { ts: Infinity }];
+            vehs.push({ v, cptArr, mainRaw, mainTs: mainC.ts, conts: [...conts.values()], ships, pps, pools, qty, dMax, bq });
+        }
+
+        // CPT bölümleri
+        // rePOPS araçları CPT'leri erken olsa bile en altta, ayrı bir bölümde
+        const isPops = x => /^rePOPS/i.test(x.v.name);
+        const secs = new Map();
+        const pops = { raw: '', ts: Infinity, list: [], pops: true };
+        for (const x of vehs) {
+            if (isPops(x)) { pops.list.push(x); continue; }
+            let s = secs.get(x.mainRaw);
+            if (!s) { s = { raw: x.mainRaw, ts: x.mainTs, list: [] }; secs.set(x.mainRaw, s); }
+            s.list.push(x);
+        }
+        const secArr = [...secs.values()].sort((a, b) => (a.ts === b.ts ? 0 : a.ts < b.ts ? -1 : 1));
+        if (pops.list.length) secArr.push(pops);
+        const mixN = vehs.filter(x => x.cptArr.length > 1).length;
+        const at = makeAreaTitle(`🚚 ARAÇ KARTLARI · ${vehs.length} araç · ${secArr.filter(x => !x.pops).length} CPT${pops.list.length ? ` · ${pops.list.length} rePOPS` : ''}${mixN ? ` · ⚠ ${mixN} araçta karışık CPT` : ''}`);
+        VB.titleEl = document.createElement('span');
+        at.appendChild(VB.titleEl);
+        const atSp = document.createElement('span');
+        atSp.className = 'vsp';
+        at.appendChild(atSp);
+        const allB = [];
+        vehs.forEach(x => x.bq.forEach((_, b) => allB.push(b)));
+        at.appendChild(vbButton(allB, "Tüm araç kartlarındaki (bütün CPT'ler) batch'leri Rodeo'da yeniden ara"));
+        wrap.appendChild(at);
+        VB.sumEl = document.createElement('div');
+        VB.sumEl.id = `${ID}-vsum`;
+        VB.sumEl.addEventListener('click', onVehSummaryClick);
+        wrap.appendChild(VB.sumEl);
+        const allBatches = new Set();
+
+        for (const s of secArr) {
+            s.list.sort((a, b) => (s.pops ? ((a.mainTs === b.mainTs ? 0 : a.mainTs < b.mainTs ? -1 : 1)) : 0) || nat(a.v.name, b.v.name));
+            const cardEls = [];
+            let secQty = 0;
+            for (const x of s.list) {
+                secQty += x.qty;
+                const mix = x.cptArr.length > 1;
+                const ppChips = [...x.pps].sort((a, b) => ppRank(a) - ppRank(b)).map(p => {
+                    const [bg, fg] = ppColor(p);
+                    return `<span class="chip" style="background:${bg};color:${fg}">${esc(shortPp(p))}</span>`;
+                }).join(' ');
+                const others = [...x.v.ids].filter(id => id !== x.v.name);
+                const mixHtml = mix
+                    ? `<span class="chip vmix" title="Bu araçta farklı CPT'ler var:\n${esc(x.cptArr.map(([r, c]) => `${r ? fmtCpt(r) : 'CPT yok'}: ${c.qty} ürün`).join('\n'))}">⚠ ${x.cptArr.length} CPT</span>`
+                    : '';
+                const bIds = [...x.bq.keys()].sort((a, b) => nat(a, b));
+                const bTxt = bIds.length ? (bIds.length > 2 ? `${esc(bIds.slice(0, 2).join(', '))} <i>+${bIds.length - 2}</i>` : esc(bIds.join(', '))) : '–';
+                let hMax = x.dMax;
+                for (const b of bIds) { const d = batchMaxDwell(b); if (d != null && (hMax == null || d > hMax)) hMax = d; }
+                const card = document.createElement('div');
+                card.className = 'card' + (mix ? ' mix' : '');
+                card.innerHTML = `
+                    <div class="ch" style="background:#e2e8f0">
+                        <span class="vid" title="${esc([...x.v.ids].join(', '))}">🚚 ${esc(x.v.name)}${others.length ? `<small>${esc(others.join(', '))}</small>` : ''}</span>
+                        ${ppChips}
+                        <span class="ctime" title="Araçtaki en erken CPT">CPT ${esc(x.mainRaw ? fmtCpt(x.mainRaw) : '-')}</span>
+                        ${mixHtml}
+                        <span class="crem"></span>
+                        <div class="vf st s-${vehStatus(bIds).key}" title="${esc(DESK_TIP)}">${statusBoxHtml(vehStatus(bIds))}</div>
+                        <div class="vline">
+                            <span title="${esc(bIds.map(b => `Batch ${b}: araçta ${x.bq.get(b)} ürün`).join('\n'))}">📦 Batch <b class="mono">${bTxt}</b></span>
+                            <span title="Araçta (konteynerlerde) okunan ürün ve shipment sayısı">🚚 <b>${x.qty}</b> ürün · <b>${x.ships.size}</b> shipment</span>
+                            <span title="Aracın batch'lerinin en uzun dwell'i (taramada okunan aşamalar + Rodeo'daki tüm work pool'lar)">⏱ en uzun dwell <b class="vmxw">${hMax != null ? esc(fmtMin(hMax)) : '–'}</b></span>
+                        </div>
+                    </div>
+                    <table><thead><tr><th>Konteyner</th><th>CPT</th><th>Aşama</th><th class="dw">Dwell</th><th class="dw">Adet</th></tr></thead><tbody></tbody></table>`;
+                // Batch work pool bloğu (Rodeo araması)
+                const bList = [...x.bq.keys()].sort((a, b) => nat(a, b));
+                if (VEH_BATCH_ON && bList.length) {
+                    const blk = document.createElement('div');
+                    blk.className = 'vbat';
+                    const single = bList.length === 1;
+                    blk.innerHTML = `<div class="vbh">${single ? '' : `🔎 Rodeo · ${bList.length} batch `}<span class="vsum"></span></div>`;
+                    for (const b of bList) {
+                        const row = document.createElement('div');
+                        row.className = 'vbr';
+                        blk.appendChild(row);
+                        if (!VB.els.has(b)) VB.els.set(b, []);
+                        VB.els.get(b).push({ el: row, inVeh: x.bq.get(b), single });
+                        allBatches.add(b);
+                    }
+                    const bo = { sumEl: blk.querySelector('.vsum'), headEl: blk.querySelector('.vbh'), single, mxEl: card.querySelector('.vmxw'), stEl: card.querySelector('.vf.st'), localMax: x.dMax, batches: bList };
+                    VB.blocks.push(bo);
+                    card.insertBefore(blk, card.querySelector('table'));
+                }
+                const tbody = card.querySelector('tbody');
+                x.conts.sort((a, b) => (a.cptTs === b.cptTs ? 0 : a.cptTs < b.cptTs ? -1 : 1) || nat(a.cont, b.cont));
+                for (const c of x.conts) {
+                    const tr = document.createElement('tr');
+                    // Karışık CPT'li araçta EN ERKEN CPT'nin satırları kırmızı
+                    const early = mix && c.cptRaw === x.mainRaw;
+                    if (early) { tr.className = 'vx'; tr.title = 'Araçtaki en erken CPT'; }
+                    tr.innerHTML = `<td class="tote"></td><td class="${early ? 'cpx' : ''}"></td><td class="st"></td><td class="dw"></td><td class="dw"></td>`;
+                    tr.cells[0].textContent = c.cont;
+                    if (bIds.length > 1 && c.batches.size) {
+                        const sm = document.createElement('small');
+                        sm.textContent = 'Batch ' + [...c.batches].join(', ');
+                        tr.cells[0].appendChild(sm);
+                    }
+                    tr.cells[0].title = `${c.ships.size} shipment${c.ships.size ? ':\n' + [...c.ships].slice(0, 30).join('\n') : ''}`;
+                    tr.cells[1].textContent = c.cptRaw ? fmtCpt(c.cptRaw) : '-';
+                    tr.cells[1].title = c.cptRaw || '';
+                    tr.cells[2].innerHTML = [...c.pools].map(p => { const [bg, fg] = poolColor(p); return `<span class="chip" style="background:${bg};color:${fg}">${esc(shortPool(p))}</span>`; }).join(' ');
+                    tr.cells[3].textContent = c.dMax != null ? fmtMin(c.dMax) : '-';
+                    tr.cells[3].title = 'Konteynerdeki en uzun dwell';
+                    tr.cells[4].textContent = String(c.qty);
+                    tbody.appendChild(tr);
+                }
+                const rem = card.querySelector('.crem');
+                const cptDate = x.mainRaw ? parseLocal(x.mainRaw) : null;
+                if (cptDate) setRem(rem, cptDate);
+                const hay = [x.v.name, ...x.v.ids, ...x.conts.map(c => c.cont), ...x.ships, ...x.bq.keys()].join(' ').toLowerCase();
+                const vi = {
+                    name: x.v.name, batches: [...x.bq.keys()], qty: x.qty, pops: !!s.pops,
+                    sec: s.pops ? '~pops' : (s.raw || '-'), secLabel: s.pops ? '🧺 rePOPS araçları' : `🕒 CPT ${s.raw ? fmtCpt(s.raw) : '-'}`,
+                    secOrder: s.pops ? Infinity : s.ts
+                };
+                VB.vinfo.push(vi);
+                vehList.push({ el: card, hay, rem, cptDate, cptTs: x.mainTs, ctimeEl: card.querySelector('.ctime'), vi });
+                cardEls.push(card);
+            }
+            const sec = document.createElement('div');
+            sec.className = 'sec';
+            const head = document.createElement('div');
+            head.className = 'sh';
+            head.style.background = s.pops ? '#7c2d12' : '#334155';
+            head.innerHTML = s.pops
+                ? `<b>🧺 rePOPS araçları</b><span>${s.list.length} araç · ${secQty} ürün · CPT'ye göre sıralı</span>`
+                : `<b>🕒 CPT ${esc(s.raw ? fmtCpt(s.raw) : '-')}</b><span>${s.list.length} araç · ${secQty} ürün</span>`;
+            {
+                const right = document.createElement('span');
+                right.className = 'shr';
+                right.appendChild(head.lastElementChild);
+                const secB = [];
+                s.list.forEach(x => x.bq.forEach((_, b) => secB.push(b)));
+                if (VEH_BATCH_ON && secB.length) right.appendChild(vbButton(secB, s.pops ? "rePOPS araçlarındaki batch'leri Rodeo'da yeniden ara" : `Sadece CPT ${s.raw ? fmtCpt(s.raw) : '-'} araçlarındaki batch'leri Rodeo'da yeniden ara`));
+                head.appendChild(right);
+            }
+            const grid = document.createElement('div');
+            grid.className = 'grid';
+            cardEls.forEach(c => grid.appendChild(c));
+            sec.appendChild(head);
+            sec.appendChild(grid);
+            wrap.appendChild(sec);
+            vehSecs.push({ el: sec, cards: cardEls });
+        }
+        // Önce önbellekten çiz, sonra eksik / eski olanları arka planda ara
+        for (const b of VB.els.keys()) vbPaint(b);
+        vbRequest([...allBatches], false);
+        vbProgress();
+        paintVehSummary();
+    }
+
+    function makeCmp(key) {
+        const dv = r => (Number.isFinite(r.dwellMin) ? r.dwellMin : -1);   // dwell okunamayanlar sona
+        const byDwell = (a, b) => (dv(a) === dv(b) ? 0 : dv(a) < dv(b) ? -1 : 1);
+        const desc = (a, b) => -byDwell(a, b);
+        if (key === 'dwellAsc') return (a, b) => {
+            const fa = Number.isFinite(a.dwellMin), fb = Number.isFinite(b.dwellMin);
+            return fa !== fb ? (fa ? -1 : 1) : byDwell(a, b);
+        };
+        if (key === 'loc') {
+            const val = r => (locOf(r.res) || 'zzzz').toLowerCase();
+            return (a, b) => val(a).localeCompare(val(b), undefined, { numeric: true, sensitivity: 'base' }) || desc(a, b);
+        }
+        return desc;
+    }
+
+    // ==============================================================
+    // LOKASYON KARTLARI: tote'lar bulundukları kata göre kartlanır (P-2-A, P-3-C ...). HRV: P-1-A215 ve üzeri ayrı kart.
+    // ==============================================================
+    function locZoneKey(r) {
+        const res = Loc.get(panelKey(r.scanId));
+        if (!res) return '~Aranıyor';
+        if (res.err) return '~Hata';
+        const a = clean(res.l || res.o || '');
+        if (res.f && LOC_RE.test(a)) {
+            const m = a.match(/^P-(\d+)-([A-Za-z])(\d*)/);
+            if (m) {
+                const letter = m[2].toUpperCase();
+                if (m[1] === HRV_FLOOR && letter === HRV_LETTER && m[3] && parseInt(m[3], 10) >= HRV_MIN_NUM) return `P-${m[1]}-${letter}-HRV`;
+                return `P-${m[1]}-${letter}`;
+            }
+            const f = a.match(/^P-(\d+)-/);
+            return `P-${f[1]}-?`;
+        }
+        if (packDesk(res)) return '~Paket masası';
+        return '~Adres yok';
+    }
+    const LOC_SPECIAL = { '~Aranıyor': '⏳ Aranıyor…', '~Hata': '⚠ Sorgu hatası', '~Paket masası': '📦 Paket masası', '~Adres yok': '— Adres yok' };
+    const locZoneLabel = k => LOC_SPECIAL[k] || k.replace(/-HRV$/, ' · HRV');
+    const locSignature = () => rows.map(r => r.scanId + ':' + locZoneKey(r)).join('|') + '#' + sortKey;
+
+    function syncLocCards() {
+        const wrap = overlay && overlay.querySelector(`#${ID}-locs`);
+        if (!wrap || !rows.length) return;
+        if (locSignature() !== locSig) { buildLocCards(); markNearestCpt(); }
+    }
+
+    function buildLocCards() {
+        const wrap = overlay && overlay.querySelector(`#${ID}-locs`);
+        if (!wrap) return;
+        locList = [];
+        locSecs = [];
+        rows.forEach(r => { r.ltrs = []; });
+        wrap.textContent = '';
+        locSig = locSignature();
+        if (!rows.length) return;
+
+        const nat = (a, b) => String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' });
+        const byPp = new Map();
+        for (const r of rows.slice().sort(makeCmp(sortKey))) {
+            const pk = ppKey(r.pp) || '-';
+            let e = byPp.get(pk);
+            if (!e) { e = { pp: r.pp, zones: new Map() }; byPp.set(pk, e); }
+            const k = locZoneKey(r);
+            if (!e.zones.has(k)) e.zones.set(k, []);
+            e.zones.get(k).push(r);
+        }
+
+        wrap.appendChild(makeAreaTitle('📍 LOKASYON KARTLARI · process path / kat / bölge'));
+        const ents = [...byPp.values()].sort((a, b) => (ppRank(a.pp) - ppRank(b.pp)) || String(a.pp).localeCompare(String(b.pp)));
+        for (const e of ents) {
+            const [bg, fg] = ppColor(e.pp);
+            const keys = [...e.zones.keys()].sort((a, b) => {
+                const sa = a.startsWith('~') ? 1 : 0, sb = b.startsWith('~') ? 1 : 0;
+                return (sa - sb) || nat(a, b);
+            });
+            const cardEls = [];
+            let toteSum = 0;
+            for (const k of keys) {
+                const grp = e.zones.get(k);
+                toteSum += grp.length;
+                const special = k.startsWith('~');
+                const card = document.createElement('div');
+                card.className = 'card';
+                card.innerHTML = `
+                    <div class="ch" style="background:${special ? '#e2e8f0' : bg}">
+                        <span class="chip" style="background:#fff;color:${special ? '#334155' : fg}">${esc(locZoneLabel(k))}</span>
+                        <span class="ccnt"></span>
+                    </div>
+                    <table><thead><tr><th>Tote</th><th>Last Location</th><th>Durum</th><th class="dw">Dwell</th></tr></thead><tbody></tbody></table>`;
+                const tbody = card.querySelector('tbody');
+                for (const r of grp) {
+                    const tr = makeLocTr(r);
+                    r.ltrs.push(tr);
+                    tbody.appendChild(tr);
+                }
+                locList.push({ el: card, rows: grp, cnt: card.querySelector('.ccnt') });
+                cardEls.push(card);
+            }
+            const sec = document.createElement('div');
+            sec.className = 'sec';
+            const head = document.createElement('div');
+            head.className = 'sh';
+            head.style.background = fg;
+            head.innerHTML = `<b>${esc(shortPp(e.pp))}</b><span>${cardEls.length} kart · ${toteSum} tote</span>`;
+            const grid = document.createElement('div');
+            grid.className = 'grid';
+            cardEls.forEach(c => grid.appendChild(c));
+            sec.appendChild(head);
+            sec.appendChild(grid);
+            wrap.appendChild(sec);
+            locSecs.push({ el: sec, cards: cardEls });
+        }
+    }
+
+    // ==============================================================
+    // DWELL KARTLARI: CPT ayrımı yok; her process path için tek kart, tote'lar dwell'e göre UZUNDAN KISAYA.
+    // ==============================================================
+    function buildDwellCards() {
+        const wrap = overlay && overlay.querySelector(`#${ID}-dwells`);
+        if (!wrap) return;
+        dwList = [];
+        rows.forEach(r => { r.dtrs = []; });
+        wrap.textContent = '';
+        if (!rows.length) return;
+        const byPp = new Map();
+        for (const r of rows.slice().sort(makeCmp('dwellDesc'))) {
+            const k = ppKey(r.pp) || '-';
+            if (!byPp.has(k)) byPp.set(k, { pp: r.pp, rows: [] });
+            byPp.get(k).rows.push(r);
+        }
+        const ents = [...byPp.values()].sort((a, b) => (ppRank(a.pp) - ppRank(b.pp)) || String(a.pp).localeCompare(String(b.pp)));
+        wrap.appendChild(makeAreaTitle(`⏱ DWELL KARTLARI · process path başına · dwell uzundan kısaya · ${rows.length} tote`));
+        const grid = document.createElement('div');
+        grid.className = 'grid';
+        for (const e of ents) {
+            const [bg, fg] = ppColor(e.pp);
+            const top = e.rows.find(r => Number.isFinite(r.dwellMin));
+            const card = document.createElement('div');
+            card.className = 'card';
+            card.innerHTML = `
+                <div class="ch" style="background:${bg}">
+                    <span class="chip" style="background:#fff;color:${fg}">${esc(shortPp(e.pp))}</span>
+                    ${top ? `<span class="cmx" title="Bu process path'teki en uzun dwell">⏱ en uzun ${esc(top.dwellRaw)}</span>` : ''}
+                    <span class="ccnt"></span>
+                </div>
+                <table><thead><tr><th>Tote / CPT</th><th>Last Location</th><th>Durum</th><th class="dw">Dwell</th></tr></thead><tbody></tbody></table>`;
+            const tbody = card.querySelector('tbody');
+            for (const r of e.rows) {
+                const tr = makeLocTr(r);
+                if (Number.isFinite(r.dwellMin)) tr.classList.add(r.dwellMin >= 60 ? 'dw60' : r.dwellMin >= 30 ? 'dw30' : 'dw0');
+                r.dtrs.push(tr);
+                tbody.appendChild(tr);
+            }
+            dwList.push({ el: card, rows: e.rows, cnt: card.querySelector('.ccnt') });
+            grid.appendChild(card);
+        }
+        wrap.appendChild(grid);
+    }
+
+    function setRem(el, cptDate) {
+        const info = remInfo(cptDate);
+        el.textContent = info ? `⏱ ${info.text}` : '';
+        el.classList.toggle('urgent', !!(info && info.urgent));
+        el.title = `Hedef: CPT − ${CPT_BUFFER_MIN} dk`;
+    }
+
+    function refreshRem() {
+        for (const g of groupList) setRem(g.rem, g.cptDate);
+        for (const g of vehList) if (g.cptDate) setRem(g.rem, g.cptDate);
+    }
+
+    // EN YAKIN CPT: CPT kartları, araç kartları ve lokasyon kartlarındaki tote CPT'leri arasında en erken olanlar kırmızı işaretlenir.
+    function markNearestCpt() {
+        let min = Infinity;
+        for (const g of groupList) if (g.ts < min) min = g.ts;
+        for (const r of rows) if (r.cptTs < min) min = r.cptTs;
+        for (const g of vehList) if (g.cptTs < min) min = g.cptTs;
+        const setNear = (el, near) => {
+            if (!el) return;
+            el.classList.toggle('near', near);
+            const base = (el.title || '').replace(/( · )?EN YAKIN CPT/g, '');
+            el.title = near ? (base ? base + ' · ' : '') + 'EN YAKIN CPT' : base;
+        };
+        const on = (el, ts) => setNear(el, Number.isFinite(min) && ts === min);
+        groupList.forEach(g => on(g.ctimeEl, g.ts));
+        vehList.forEach(g => on(g.ctimeEl, g.cptTs));
+        if (overlay) overlay.querySelectorAll('.tcpt').forEach(el => on(el, Number(el.dataset.ts)));
+    }
+
+    // CPT + Process Path kartlarını, araç kartlarını ve lokasyon kartlarını oluşturup diz
+    function renderBody() {
+        const wrap = overlay && overlay.querySelector(`#${ID}-cards`);
+        if (!wrap) return;
+        groupList = [];
+        secList = [];
+
+        const map = new Map();
+        for (const r of rows.slice().sort(makeCmp(sortKey))) {
+            const k = `${r.cptRaw}||${r.pp}`;
+            if (!map.has(k)) map.set(k, { raw: r.cptRaw, pp: r.pp, ts: r.cptTs, rows: [] });
+            map.get(k).rows.push(r);
+        }
+        const groups = [...map.values()].sort((a, b) =>
+            (ppRank(a.pp) - ppRank(b.pp)) ||
+            (a.ts === b.ts ? 0 : a.ts < b.ts ? -1 : 1) ||
+            String(a.pp).localeCompare(String(b.pp)));
+
+        const cptCards = [];
+        for (const g of groups) {
+            const [bg, fg] = ppColor(g.pp);
+            const card = document.createElement('div');
+            card.className = 'card';
+            card.innerHTML = `
+                <div class="ch" style="background:${bg}">
+                    <span class="chip" style="background:#fff;color:${fg}">${esc(shortPp(g.pp))}</span>
+                    <span class="ctime" style="color:${fg}">CPT ${esc(fmtCpt(g.raw))}</span>
+                    <span class="ccnt"></span>
+                    <span class="crem"></span>
+                </div>
+                <table><thead><tr><th>Tote</th><th>Last Location</th><th>Durum</th><th class="dw">Dwell</th></tr></thead><tbody></tbody></table>`;
+            const tbody = card.querySelector('tbody');
+            g.rows.forEach(r => tbody.appendChild(r.tr));
+            const cptDate = parseLocal(g.raw);
+            const rem = card.querySelector('.crem');
+            setRem(rem, cptDate);
+            groupList.push({ el: card, rows: g.rows, cnt: card.querySelector('.ccnt'), rem, cptDate, ts: g.ts, ctimeEl: card.querySelector('.ctime') });
+            cptCards.push({ card, pp: g.pp });
+        }
+
+        wrap.textContent = '';
+        if (cptCards.length) {
+            wrap.appendChild(makeAreaTitle('🕒 CPT KARTLARI'));
+            for (const g of groupByPp(cptCards)) wrap.appendChild(makeSection(g.pp, g.cards));
+        }
+        buildVehCards();
+        buildLocCards();
+        buildDwellCards();
+        markNearestCpt();
+        applyFilters();
+    }
+
+    function applyFilters() {
+        if (!overlay) return;
+        syncLocCards();
+        const q = overlay.querySelector(`#${ID}-f-q`).value.toLowerCase().trim();
+        const fl = overlay.querySelector(`#${ID}-f-loc`).value.toLowerCase().trim();
+        for (const r of rows) {
+            if (!r.tr) continue;
+            const loc = locOf(r.res).toLowerCase();
+            const hay = `${r.scanId} ${r.shipId} ${r.sku} ${r.batch}`.toLowerCase();
+            const show = (!q || hay.includes(q)) && (!fl || loc.startsWith(fl));
+            r.visible = show;
+            r.tr.style.display = show ? '' : 'none';
+            if (r.ltrs) r.ltrs.forEach(t => { t.style.display = show ? '' : 'none'; });
+            if (r.dtrs) r.dtrs.forEach(t => { t.style.display = show ? '' : 'none'; });
+        }
+        const showCpt = !viewKey || viewKey === 'cpt';
+        const showVeh = !viewKey || viewKey === 'veh';
+        const showLoc = !viewKey || viewKey === 'loc';
+        const showDw = !viewKey || viewKey === 'dwell';
+        const areaCards = overlay.querySelector(`#${ID}-cards`);
+        const areaVehs = overlay.querySelector(`#${ID}-vehs`);
+        const areaLocs = overlay.querySelector(`#${ID}-locs`);
+        if (areaCards) areaCards.style.display = showCpt ? '' : 'none';
+        if (areaVehs) areaVehs.style.display = showVeh ? '' : 'none';
+        if (areaLocs) areaLocs.style.display = showLoc ? '' : 'none';
+        const areaDw = overlay.querySelector(`#${ID}-dwells`);
+        if (areaDw) areaDw.style.display = showDw ? '' : 'none';
+        for (const g of dwList) {
+            const vis = g.rows.filter(r => r.visible).length;
+            g.el.style.display = vis ? '' : 'none';
+            g.cnt.textContent = `${vis} tote`;
+        }
+
+        applyVehFilter();
+        for (const g of groupList) {
+            const vis = g.rows.filter(r => r.visible).length;
+            g.el.style.display = vis ? '' : 'none';
+            g.cnt.textContent = `${vis} tote`;
+        }
+        for (const g of locList) {
+            const vis = g.rows.filter(r => r.visible).length;
+            g.el.style.display = vis ? '' : 'none';
+            g.cnt.textContent = `${vis} tote`;
+        }
+        for (const sec of secList) {
+            sec.el.style.display = sec.cards.some(c => c.style.display !== 'none') ? '' : 'none';
+        }
+        for (const sec of locSecs) {
+            sec.el.style.display = sec.cards.some(c => c.style.display !== 'none') ? '' : 'none';
+        }
+        updateSummary();
+    }
+
+    function updateSummary() {
+        const sum = overlay && overlay.querySelector(`#${ID}-sum`);
+        if (!sum) return;
+        let ok = 0, nf = 0, er = 0, shown = 0;
+        rows.forEach(r => {
+            if (r.visible !== false) shown++;
+            const x = r.res;
+            if (!x) return;
+            if (x.err) er++; else if (locOf(x)) ok++; else nf++;
+        });
+        const pend = rows.length - ok - nf - er;
+        const cnt = {};
+        for (const blk of VB.blocks) if (blk.stKey) cnt[blk.stKey] = (cnt[blk.stKey] || 0) + 1;
+        const stHtml = ['problem', 'rebin', 'ready', 'desk', 'pick', 'other'].filter(k => cnt[k])
+            .map(k => `<span style="background:${VST[k][1]};font-weight:700" title="Araç durumu (Rodeo batch araması)">${esc(VST[k][0])} ${cnt[k]}</span>`).join('');
+        sum.innerHTML = `<span>${rows.length} tote</span>` +
+            (shown !== rows.length ? `<span>${shown} gösteriliyor</span>` : '') +
+            `<span class="g">${ok} adres</span>` +
+            (nf ? `<span class="r">${nf} adres yok</span>` : '') +
+            (er ? `<span style="background:#dc2626" title="Sorgu başarısız oldu (adres yok demek değil)">${er} sorgu hatası</span>` : '') +
+            (pend ? `<span>${pend} aranıyor</span>` : '') +
+            (groupList.length ? `<span>🕒 ${groupList.length} CPT kartı</span>` : '') +
+            (vehList.length ? `<span style="background:#475569" title="Araç kartı (Outer Scannable ID araç olanlar)">🚚 ${vehList.length} araç</span>` : '') +
+            stHtml;
+        const bar = overlay.querySelector(`#${ID}-prog i`);
+        if (bar) bar.style.width = rows.length ? `${Math.round(((ok + nf + er) / rows.length) * 100)}%` : (listDone ? '100%' : '0');
+        const working = pend > 0 || Loc.pendingCount() > 0;
+        if (listDone && !working && doneMs === null) {
+            doneMs = Date.now() - scanT0;
+            stopStopwatch(); paintTimer();
+            console.log(`[${ID}] ${rows.length} tote tamamlandı: toplam ${fmtDur(doneMs)} (liste okuma ${fmtDur(listMs)})`);
+        }
+        if (Loc.error()) setStatus(Loc.error(), true);
+        else if (!listDone) { /* liste okunurken durum metni onPage ile yazılır */ }
+        else if (working) setStatus('Lokasyonlar aranıyor…');
+        else if (er) setStatus(`⚠ ${er} sorgu başarısız (adres yok değil). "Yeniden tara" ile tekrar dene; sürerse qifcr oturumunu / F12 konsolunu kontrol et.`, true);
+        else setStatus(`✔ Tamamlandı${doneMs !== null ? ' · ' + fmtDur(doneMs) : ''}`);
+        if (!pend && rows.length && !finalRendered) {
+            finalRendered = true;
+            if (sortKey === 'loc') renderBody();
+        }
+    }
+
+    // Rodeo'nun her sayfasında: sağ kenar sekme şeridine "Pack Tracking" sekmesi eklenir (Buffer Tracking'in hemen altı).
+    function initPanel() {
+        dockH = dockRegister('pack', 'Pack Tracking', 1.5, '#c7d2fe', { open: openModal, close: closeModal, isOpen: isPanelOpen });
+
+        let tick = null;
+        const refreshSoon = () => {
+            if (tick) return;
+            tick = setTimeout(() => { tick = null; if (overlay) applyFilters(); }, UI_THROTTLE_MS);
+        };
+        Loc.sub((type, id) => {
+            if (!overlay) return;
+            if (type === 'update' && rowById.has(id)) paintRow(rowById.get(id));
+            refreshSoon();
+        });
+    }
+
+    // ==============================================================
+    // START
+    // ==============================================================
+    function start() {
+        // FC yolu olmayan sayfalarda (ör. Rodeo ana sayfası) hiçbir şey yapma
+        if (!parseRodeoUrl()) { console.log(`[${ID}] FC / region bulunamadı, script bu sayfada çalışmıyor`); return; }
+        if (isExsdPage()) rememberExsd();   // ExSD dışı sayfalarda pool linkleri için en son ExSD adresi hatırlanır
+        initPanel();
+    }
+
+    start();
+})();
