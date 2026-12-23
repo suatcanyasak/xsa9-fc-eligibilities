@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Rodeo Buffer Tracking [ExSD paneli + ItemList sütunu]
 // @namespace    rodeo-tote-last-location
-// @version      12.2.0
-// @description  Buffer kartları (cvBUFFERA). v12.2.0: Auto Dwelling kaldırıldı. v12.1.0: Toplanmayan ürün şeritleri kaldırıldı; panel açılınca tarama otomatik başlar. v12.0.0: CPT kartları, Araç kartları ve Lokasyon kartları ayrı "Pack Tracking" scriptine taşındı. 5 Process Path'in (PPMultiSmallMPPB, PPMultiNonSort, PPSingles, PPGiftWrap, PPGiftWrapSingles) PickingPicked tote'larını Inventory History'de paralel arar, en son hareketin Old Bin'ini "Last Location" yazar. ItemList sayfasında "Last Location" sütunu ekler. SIFIRLA / ATAMA YAP uyarıları. v11.1.0: Buffer kategorileri (HAZIR / TOPLAMASI BİTEN / DEVAM EDEN) için process path'e göre ayrılmış özet alanı eklendi (kart/ürün/tote sayıları, buffer adları; tıklayınca ilgili görünüme geçer). v11.0.0: "Buffer Tracking" sekmesi Rodeo'nun TÜM sayfalarında sağ kenarda görünür; ExSD dışı sayfalarda pool linkleri ExSD sayfası arka planda okunarak alınır. Script başka scripte bağımlı DEĞİL (picker verisi picking-console'dan kendi isteğiyle alınır). Panel sağdan sola kayar; başka sekmeye tıklanınca / aynı sekmeye tekrar tıklanınca / Esc ile kapanır. v11.1.1: TRANSSHIPMENTS görünümündeki ExSD adresi 'son ExSD' olarak hatırlanmaz. v11.2.0: Buffer kartlarında toplanmamış shipment'lara bağlı toplanan ürün adetleri gösterilir (satır rozeti, grup başlığı, kalan ürünler başlığı, kart sayacı). v11.5.0: Bağlı tote kontrolü: sıfırlanacak shipment'ın toplanmış ürünlerinin bulunduğu tote'lardaki BAŞKA shipment'lara ait ürünler de listelenir ve "⚠ DOLAYLI" ile işaretlenir.
+// @version      12.3.0
+// @description  Buffer kartları (cvBUFFERA). v12.3.0: Auto Dwelling kaldırıldı. v12.2.0: Özetteki buffer adına tıklayınca o karta, özet kutusuna / görünüm butonuna / uyarı filtresine tıklayınca filtrelenen kartlara otomatik kaydırır. v12.1.0: Toplanmayan ürün şeritleri kaldırıldı; panel açılınca tarama otomatik başlar. v12.0.0: CPT kartları, Araç kartları ve Lokasyon kartları ayrı "Pack Tracking" scriptine taşındı. 5 Process Path'in (PPMultiSmallMPPB, PPMultiNonSort, PPSingles, PPGiftWrap, PPGiftWrapSingles) PickingPicked tote'larını Inventory History'de paralel arar, en son hareketin Old Bin'ini "Last Location" yazar. ItemList sayfasında "Last Location" sütunu ekler. SIFIRLA / ATAMA YAP uyarıları. v11.1.0: Buffer kategorileri (HAZIR / TOPLAMASI BİTEN / DEVAM EDEN) için process path'e göre ayrılmış özet alanı eklendi (kart/ürün/tote sayıları, buffer adları; tıklayınca ilgili görünüme geçer). v11.0.0: "Buffer Tracking" sekmesi Rodeo'nun TÜM sayfalarında sağ kenarda görünür; ExSD dışı sayfalarda pool linkleri ExSD sayfası arka planda okunarak alınır. Script başka scripte bağımlı DEĞİL (picker verisi picking-console'dan kendi isteğiyle alınır). Panel sağdan sola kayar; başka sekmeye tıklanınca / aynı sekmeye tekrar tıklanınca / Esc ile kapanır. v11.1.1: TRANSSHIPMENTS görünümündeki ExSD adresi 'son ExSD' olarak hatırlanmaz. v11.2.0: Buffer kartlarında toplanmamış shipment'lara bağlı toplanan ürün adetleri gösterilir (satır rozeti, grup başlığı, kalan ürünler başlığı, kart sayacı). v11.5.0: Bağlı tote kontrolü: sıfırlanacak shipment'ın toplanmış ürünlerinin bulunduğu tote'lardaki BAŞKA shipment'lara ait ürünler de listelenir ve "⚠ DOLAYLI" ile işaretlenir.
 // @author       Suat Can Yasak
 // @match        https://rodeo-dub.amazon.com/*
 // @match        https://rodeo-iad.amazon.com/*
@@ -756,6 +756,9 @@
         #${ID}-bsum .bs .bnames { display: flex; flex-wrap: wrap; gap: 4px; max-height: 84px; overflow-y: auto; }
         #${ID}-bsum .bs .bnames span { padding: 1px 8px; border-radius: 8px; background: #fff; border: 1px solid #cbd5e1; color: #0f172a; font: 700 12px Consolas, "Courier New", monospace; white-space: nowrap; }
         #${ID}-bsum .bs .bnames span.hp { border-color: #7c3aed; color: #5b21b6; }
+        #${ID}-bsum .bs .bnames span[data-bname] { cursor: pointer; }
+        #${ID}-bsum .bs .bnames span[data-bname]:hover { background: #e0e7ff; }
+        #${ID}-bufs .card.flash { outline: 4px solid #f59e0b; outline-offset: 2px; }
         #${ID}-bsum .bs .bnames span i { font-style: normal; color: #c2410c; margin-left: 3px; }
         #${ID}-bsum .bs .bnone { color: #94a3b8; font: 400 13px Arial, sans-serif; }
         #${ID}-bsum .bsx { font: 600 12px "Segoe UI", Arial, sans-serif; color: #475569; }
@@ -2043,11 +2046,16 @@
         fillPools();
 
         overlay.addEventListener('click', e => {
+            // Özetteki buffer adı: o buffer kartına git
+            const nm = e.target.closest('[data-bname]');
+            if (nm) { e.stopPropagation(); goToBufCard(nm.dataset.bname); return; }
             const vb = e.target.closest('[data-view]');
             if (vb) {
                 // Özet kartına (bs) aynı kategoride tekrar tıklayınca "Hepsi" görünümüne dön
                 if (vb.classList.contains('bs') && vb.dataset.view === viewKey) setView('');
                 else setView(vb.dataset.view);
+                // Filtre uygulandıysa filtrelenen kartlara kaydır
+                if (viewKey) scrollToFiltered();
                 return;
             }
             const act = e.target.closest('[data-act]')?.dataset.act;
@@ -2057,7 +2065,10 @@
         overlay.addEventListener('change', e => {
             const t = e.target;
             if (t.id === `${ID}-sort`) { sortKey = t.value; idbSet('sortKey', sortKey); renderBody(); }
-            else if (t.classList.contains('wfc')) applyFilters();
+            else if (t.classList.contains('wfc')) {
+                applyFilters();
+                if (overlay.querySelector('.wfc:checked')) scrollToFiltered();
+            }
             else if (t.id === `${ID}-zoom`) { prefZoom = t.value; idbSet('zoom', prefZoom); overlay.querySelector(`#${ID}-body`).style.zoom = t.value; }
             else if (t.id === `${ID}-prio`) {
                 prefPrio = t.value;
@@ -2848,7 +2859,7 @@
         let html = `<div class="bst"><b>Toplam ${bufList.length} kart</b>` +
             `<span class="r">🚀 ${tot.ready} hazır</span><span class="d">✅ ${tot.done} toplaması biten</span><span class="n">⏳ ${tot.run} devam eden</span>` +
             (tot.unk ? `<span>❔ ${tot.unk} durumu okunamadı</span>` : '') +
-            `<small>${bufList.length - nobufN} buffer'lı + ${nobufN} buffer'sız batch 🚫 · kategoriye tıklayınca o görünüme geçer, tekrar tıklayınca Hepsi'ne döner</small></div>`;
+            `<small>${bufList.length - nobufN} buffer'lı + ${nobufN} buffer'sız batch 🚫 · kategoriye tıklayınca o görünüme geçer, tekrar tıklayınca Hepsi'ne döner · buffer adına tıklayınca kartına gider</small></div>`;
 
         for (const ent of ents) {
             const [, fg] = ppColor(ent.pp);
@@ -2866,7 +2877,7 @@
                 const meta = !list.length ? '' : (c.k === 'run'
                     ? `${rem} ürün kaldı · toplam ${items} ürün · ${totes} tote`
                     : `toplam ${items} ürün · ${totes} tote`);
-                const names = list.map(g => `<span class="${g.hot ? 'hp' : ''}" title="${esc(g.nobuf ? 'Buffer yok · batch ' : '')}${esc(g.name)}${g.hot ? ' · HOTPICK' : ''}">${g.hot ? '🔥 ' : ''}${g.nobuf ? '🚫 ' : ''}${esc(g.name)}${c.k === 'run' && g.rem ? `<i>${g.rem}</i>` : ''}</span>`).join('');
+                const names = list.map(g => `<span class="${g.hot ? 'hp' : ''}" data-bname="${esc(g.name)}" title="${esc(g.nobuf ? 'Buffer yok · batch ' : '')}${esc(g.name)}${g.hot ? ' · HOTPICK' : ''} · kartına git">${g.hot ? '🔥 ' : ''}${g.nobuf ? '🚫 ' : ''}${esc(g.name)}${c.k === 'run' && g.rem ? `<i>${g.rem}</i>` : ''}</span>`).join('');
                 html += `<div class="bs ${c.cls}${list.length ? '' : ' emp'}${viewKey === c.k ? ' sel' : ''}" data-view="${c.k}" title="${esc(c.hint)}">` +
                     `<div class="bt">${c.title}<span class="bnum">${list.length}<small>kart</small></span></div>` +
                     (meta ? `<div class="bm">${meta}${hot ? ` · 🔥 ${hot} hotpick` : ''}</div>` : '') +
@@ -2876,6 +2887,31 @@
             html += `</div></div>`;
         }
         el.innerHTML = html;
+    }
+
+    // ---- Otomatik kaydırma: buffer kartına git / filtrelenen kartlara kaydır ----
+    function flashCards(els) {
+        els.forEach(el => el.classList.add('flash'));
+        setTimeout(() => els.forEach(el => el.classList.remove('flash')), 1600);
+    }
+    function goToBufCard(name) {
+        let g = bufList.find(x => x.name === name);
+        if (!g) return;
+        // Kart, seçili görünüm / uyarı filtresi yüzünden gizliyse filtreleri kaldır
+        if (g.el.style.display === 'none') {
+            overlay.querySelectorAll('.wfc:checked').forEach(c => { c.checked = false; });
+            setView('');
+            g = bufList.find(x => x.name === name) || g;
+        }
+        g.el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        flashCards([g.el]);
+    }
+    function scrollToFiltered() {
+        const shown = bufList.filter(g => g.el.style.display !== 'none');
+        if (!shown.length) return;
+        const sec = secList.find(x => x.cards.includes(shown[0].el));
+        (sec ? sec.el : shown[0].el).scrollIntoView({ behavior: 'smooth', block: 'start' });
+        flashCards(shown.map(g => g.el));
     }
 
     function makeCmp(key) {
