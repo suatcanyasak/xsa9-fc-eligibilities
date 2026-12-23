@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Rodeo Buffer Tracking [ExSD paneli + ItemList sütunu]
 // @namespace    rodeo-tote-last-location
-// @version      12.3.0
-// @description  Buffer kartları (cvBUFFERA). v12.3.0: Auto Dwelling kaldırıldı. v12.2.0: Özetteki buffer adına tıklayınca o karta, özet kutusuna / görünüm butonuna / uyarı filtresine tıklayınca filtrelenen kartlara otomatik kaydırır. v12.1.0: Toplanmayan ürün şeritleri kaldırıldı; panel açılınca tarama otomatik başlar. v12.0.0: CPT kartları, Araç kartları ve Lokasyon kartları ayrı "Pack Tracking" scriptine taşındı. 5 Process Path'in (PPMultiSmallMPPB, PPMultiNonSort, PPSingles, PPGiftWrap, PPGiftWrapSingles) PickingPicked tote'larını Inventory History'de paralel arar, en son hareketin Old Bin'ini "Last Location" yazar. ItemList sayfasında "Last Location" sütunu ekler. SIFIRLA / ATAMA YAP uyarıları. v11.1.0: Buffer kategorileri (HAZIR / TOPLAMASI BİTEN / DEVAM EDEN) için process path'e göre ayrılmış özet alanı eklendi (kart/ürün/tote sayıları, buffer adları; tıklayınca ilgili görünüme geçer). v11.0.0: "Buffer Tracking" sekmesi Rodeo'nun TÜM sayfalarında sağ kenarda görünür; ExSD dışı sayfalarda pool linkleri ExSD sayfası arka planda okunarak alınır. Script başka scripte bağımlı DEĞİL (picker verisi picking-console'dan kendi isteğiyle alınır). Panel sağdan sola kayar; başka sekmeye tıklanınca / aynı sekmeye tekrar tıklanınca / Esc ile kapanır. v11.1.1: TRANSSHIPMENTS görünümündeki ExSD adresi 'son ExSD' olarak hatırlanmaz. v11.2.0: Buffer kartlarında toplanmamış shipment'lara bağlı toplanan ürün adetleri gösterilir (satır rozeti, grup başlığı, kalan ürünler başlığı, kart sayacı). v11.5.0: Bağlı tote kontrolü: sıfırlanacak shipment'ın toplanmış ürünlerinin bulunduğu tote'lardaki BAŞKA shipment'lara ait ürünler de listelenir ve "⚠ DOLAYLI" ile işaretlenir.
+// @version      12.4.0
+// @description  Buffer kartları (cvBUFFERA). v12.4.0: Auto Dwelling kaldırıldı. v12.3.0: ⏱ Dwell kartları görünümü (process path başına tek kart, PickingPicked tote'ları dwell'e göre uzundan kısaya). v12.2.0: Özetteki buffer adına tıklayınca o karta, özet kutusuna / görünüm butonuna / uyarı filtresine tıklayınca filtrelenen kartlara otomatik kaydırır. v12.1.0: Toplanmayan ürün şeritleri kaldırıldı; panel açılınca tarama otomatik başlar. v12.0.0: CPT kartları, Araç kartları ve Lokasyon kartları ayrı "Pack Tracking" scriptine taşındı. 5 Process Path'in (PPMultiSmallMPPB, PPMultiNonSort, PPSingles, PPGiftWrap, PPGiftWrapSingles) PickingPicked tote'larını Inventory History'de paralel arar, en son hareketin Old Bin'ini "Last Location" yazar. ItemList sayfasında "Last Location" sütunu ekler. SIFIRLA / ATAMA YAP uyarıları. v11.1.0: Buffer kategorileri (HAZIR / TOPLAMASI BİTEN / DEVAM EDEN) için process path'e göre ayrılmış özet alanı eklendi (kart/ürün/tote sayıları, buffer adları; tıklayınca ilgili görünüme geçer). v11.0.0: "Buffer Tracking" sekmesi Rodeo'nun TÜM sayfalarında sağ kenarda görünür; ExSD dışı sayfalarda pool linkleri ExSD sayfası arka planda okunarak alınır. Script başka scripte bağımlı DEĞİL (picker verisi picking-console'dan kendi isteğiyle alınır). Panel sağdan sola kayar; başka sekmeye tıklanınca / aynı sekmeye tekrar tıklanınca / Esc ile kapanır. v11.1.1: TRANSSHIPMENTS görünümündeki ExSD adresi 'son ExSD' olarak hatırlanmaz. v11.2.0: Buffer kartlarında toplanmamış shipment'lara bağlı toplanan ürün adetleri gösterilir (satır rozeti, grup başlığı, kalan ürünler başlığı, kart sayacı). v11.5.0: Bağlı tote kontrolü: sıfırlanacak shipment'ın toplanmış ürünlerinin bulunduğu tote'lardaki BAŞKA shipment'lara ait ürünler de listelenir ve "⚠ DOLAYLI" ile işaretlenir.
 // @author       Suat Can Yasak
 // @match        https://rodeo-dub.amazon.com/*
 // @match        https://rodeo-iad.amazon.com/*
@@ -619,6 +619,20 @@
     GM_addStyle(BASE_CSS);
     // Buffer kartları, temel kart görünümünü kullanır
     GM_addStyle(BASE_CSS.split(`#${ID}-cards`).join(`#${ID}-bufs`));
+    GM_addStyle(BASE_CSS.split(`#${ID}-cards`).join(`#${ID}-dwells`));
+    GM_addStyle(`
+        #${ID}-dwells { background: #fff7ed; border: 2px solid #c2410c; border-radius: 12px; padding: 12px; margin-bottom: 26px; }
+        #${ID}-dwells:empty { display: none; margin: 0; padding: 0; border: 0; }
+        #${ID}-dwells .at { background: #c2410c; color: #fff; }
+        #${ID}-dwells .card { border: 1px solid #fb923c; }
+        #${ID}-dwells td.tote { font: 800 15px Consolas, "Courier New", monospace; color: #0f172a; background: #f8fafc; border-left: 5px solid #ea580c; }
+        #${ID}-dwells .tcpt { display: inline-block; margin-top: 3px; padding: 2px 10px; border-radius: 999px; background: #e0f2fe; color: #075985; font: 800 13px Arial, sans-serif; white-space: nowrap; }
+        #${ID}-dwells .tcpt.near { background: #ef4444; color: #fff; }
+        #${ID}-dwells td.dw { font-size: 15px; }
+        #${ID}-dwells tr.dw60 td.dw { color: #b91c1c; }
+        #${ID}-dwells tr.dw30 td.dw { color: #c2410c; }
+        #${ID}-dwells .ch .cmx { font: 800 14px "Segoe UI", Arial, sans-serif; color: #9a3412; }
+    `);
 
     // Uyarı (SIFIRLA / ATAMA YAP) stilleri: buffer kartlarında kullanılır
     const WARN_CSS = `
@@ -1363,7 +1377,8 @@
     let bufList = [];
     let secList = [];
     let remList = [];
-    let viewKey = '';             // Görünüm: '' | ready | done | run
+    let viewKey = '';             // Görünüm: '' | ready | done | run | dwell
+    let dwList = [];
     let liveSink = new Map();
     let prioCpts = new Set();
     let scanT0 = 0, listMs = null, doneMs = null, listDone = false, stopwatch = null;
@@ -1373,7 +1388,7 @@
     const IDB_STORE = 'kv';
     const PREF_SORTS = ['dwellAsc', 'dwellDesc', 'loc'];
     const PREF_ZOOMS = ['1', '1.15', '1.3'];
-    const PREF_VIEWS = ['', 'ready', 'done', 'run'];
+    const PREF_VIEWS = ['', 'ready', 'done', 'run', 'dwell'];
     let prefZoom = '1';
     let prefPrio = '';
     const idbP = new Promise(resolve => {
@@ -2019,6 +2034,7 @@
                             <button type="button" class="vb" data-view="ready" title="Sadece HAZIR olan buffer / batch kartları">🚀 Buffer: HAZIR olanlar</button>
                             <button type="button" class="vb" data-view="done" title="Toplaması bitmiş, tote'ları hâlâ PickingPicked olan kartlar">✅ Buffer: toplaması BİTENLER</button>
                             <button type="button" class="vb" data-view="run" title="Toplaması süren kartlar">⏳ Buffer: toplaması SÜRENLER</button>
+                            <button type="button" class="vb" data-view="dwell" title="Process path başına tek kart: PickingPicked tote'ları dwell'e göre uzundan kısaya (CPT ayrımı yok)">⏱ Dwell kartları</button>
                         </span>
                         <select id="${ID}-zoom" title="Kart yazı boyutu (seçimin hatırlanır)">
                             <option value="1">Yazı: normal</option>
@@ -2248,7 +2264,7 @@
     // ---- kartlar ----
     function buildTable(errors) {
         const body = overlay.querySelector(`#${ID}-body`);
-        body.innerHTML = `${errors.length ? `<div id="${ID}-msg" class="err">${esc(errors.join(' | '))}</div>` : ''}<div id="${ID}-bsum"></div><div id="${ID}-bufs"></div>`;
+        body.innerHTML = `${errors.length ? `<div id="${ID}-msg" class="err">${esc(errors.join(' | '))}</div>` : ''}<div id="${ID}-bsum"></div><div id="${ID}-bufs"></div><div id="${ID}-dwells"></div>`;
 
         for (const r of rows) {
             const tr = document.createElement('tr');
@@ -2256,6 +2272,7 @@
             r.tr = tr;
             r.btrs = [];
             r.bufs = [];
+            r.dtrs = [];
             r.visible = true;
             renderStatic(r);
             paintRow(r);
@@ -2281,6 +2298,7 @@
         c[1].innerHTML = `<span class="badge ${locClass(res)}">${esc(locText(res))}</span>`;
         c[1].title = locTitle(res);
         if (r.btrs) r.btrs.forEach(t => paintLocCell(t, res));
+        if (r.dtrs) r.dtrs.forEach(t => paintLocCell(t, res));
     }
 
     function paintLocCell(tr, res) {
@@ -2889,6 +2907,65 @@
         el.innerHTML = html;
     }
 
+    // ==============================================================
+    // DWELL KARTLARI: CPT ayrımı yok; her process path için tek kart, PickingPicked tote'ları dwell'e göre UZUNDAN KISAYA.
+    // ==============================================================
+    function makeDwTr(r) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = '<td class="tote"></td><td class="loc"></td><td class="st"></td><td class="dw"></td>';
+        const c = tr.cells;
+        c[0].innerHTML = `${esc(r.scanId)}<br><span class="tcpt" data-ts="${r.cptTs}">CPT ${esc(fmtCpt(r.cptRaw))}</span>`;
+        c[0].title = `Shipment: ${r.shipId}\nProcess Path: ${r.pp}\nCPT: ${r.cptRaw}${r.batch && r.batch !== '-' ? '\nBatch: ' + r.batch : ''}`;
+        const [sbg, sfg] = poolColor(r.workPool);
+        c[2].innerHTML = `<span class="chip" style="background:${sbg};color:${sfg}">${esc(shortPool(r.workPool))}</span>`;
+        c[2].title = r.workPool;
+        c[3].textContent = r.dwellRaw;
+        paintLocCell(tr, r.res || Loc.get(panelKey(r.scanId)));
+        return tr;
+    }
+    function buildDwellCards() {
+        const wrap = overlay && overlay.querySelector(`#${ID}-dwells`);
+        if (!wrap) return;
+        dwList = [];
+        rows.forEach(r => { r.dtrs = []; });
+        wrap.textContent = '';
+        if (!rows.length) return;
+        const dv = r => (Number.isFinite(r.dwellMin) ? r.dwellMin : -1);   // dwell okunamayanlar sona
+        const byPp = new Map();
+        for (const r of rows.slice().sort((a, b) => dv(b) - dv(a))) {
+            const k = ppKey(r.pp) || '-';
+            if (!byPp.has(k)) byPp.set(k, { pp: r.pp, rows: [] });
+            byPp.get(k).rows.push(r);
+        }
+        const ents = [...byPp.values()].sort((a, b) => (ppRank(a.pp) - ppRank(b.pp)) || String(a.pp).localeCompare(String(b.pp)));
+        wrap.appendChild(makeAreaTitle(`⏱ DWELL KARTLARI · process path başına · dwell uzundan kısaya · ${rows.length} tote`));
+        const grid = document.createElement('div');
+        grid.className = 'grid';
+        for (const e of ents) {
+            const [bg, fg] = ppColor(e.pp);
+            const top = e.rows.find(r => Number.isFinite(r.dwellMin));
+            const card = document.createElement('div');
+            card.className = 'card';
+            card.innerHTML = `
+                <div class="ch" style="background:${bg}">
+                    <span class="chip" style="background:#fff;color:${fg}">${esc(shortPp(e.pp))}</span>
+                    ${top ? `<span class="cmx" title="Bu process path'teki en uzun dwell">⏱ en uzun ${esc(top.dwellRaw)}</span>` : ''}
+                    <span class="ccnt"></span>
+                </div>
+                <table><thead><tr><th>Tote / CPT</th><th>Last Location</th><th>Durum</th><th class="dw">Dwell</th></tr></thead><tbody></tbody></table>`;
+            const tbody = card.querySelector('tbody');
+            for (const r of e.rows) {
+                const tr = makeDwTr(r);
+                if (Number.isFinite(r.dwellMin)) tr.classList.add(r.dwellMin >= 60 ? 'dw60' : r.dwellMin >= 30 ? 'dw30' : 'dw0');
+                r.dtrs.push(tr);
+                tbody.appendChild(tr);
+            }
+            dwList.push({ el: card, rows: e.rows, cnt: card.querySelector('.ccnt') });
+            grid.appendChild(card);
+        }
+        wrap.appendChild(grid);
+    }
+
     // ---- Otomatik kaydırma: buffer kartına git / filtrelenen kartlara kaydır ----
     function flashCards(els) {
         els.forEach(el => el.classList.add('flash'));
@@ -2907,6 +2984,11 @@
         flashCards([g.el]);
     }
     function scrollToFiltered() {
+        if (viewKey === 'dwell') {
+            const a = overlay.querySelector(`#${ID}-dwells`);
+            if (a) a.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            return;
+        }
         const shown = bufList.filter(g => g.el.style.display !== 'none');
         if (!shown.length) return;
         const sec = secList.find(x => x.cards.includes(shown[0].el));
@@ -2947,6 +3029,7 @@
         };
         const on = (el, ts) => setNear(el, Number.isFinite(min) && ts === min);
         bufList.forEach(g => on(g.ctimeEl, g.cptTs));
+        if (overlay) overlay.querySelectorAll(`#${ID}-dwells .tcpt`).forEach(el => on(el, Number(el.dataset.ts)));
     }
 
     // Buffer kartları
@@ -2955,6 +3038,7 @@
         secList = [];
         remList = [];
         buildBufferCards();
+        buildDwellCards();
         markNearestCpt();
         applyFilters();
     }
@@ -2972,6 +3056,14 @@
             r.visible = show;
             r.tr.style.display = show ? '' : 'none';
             if (r.btrs) r.btrs.forEach(t => { t.style.display = show ? '' : 'none'; });
+            if (r.dtrs) r.dtrs.forEach(t => { t.style.display = show ? '' : 'none'; });
+        }
+        const areaDw = overlay.querySelector(`#${ID}-dwells`);
+        if (areaDw) areaDw.style.display = (!viewKey || viewKey === 'dwell') ? '' : 'none';
+        for (const g of dwList) {
+            const vis = g.rows.filter(r => r.visible).length;
+            g.el.style.display = vis ? '' : 'none';
+            g.cnt.textContent = `${vis} tote`;
         }
         const isStat = ['ready', 'done', 'run'].includes(viewKey);
         const bf = isStat ? viewKey : '';
