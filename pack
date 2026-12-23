@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Rodeo Pack Tracking [CPT + Araç + Lokasyon kartları]
 // @namespace    rodeo-pack-tracking
-// @version      1.3.0
-// @description  Rodeo'nun tüm sayfalarında sağ kenarda "Pack Tracking" sekmesi. Panel açılınca tarama otomatik başlar. 🕒 CPT kartları (PickingPicked tote'ları + Last Location), 🚚 Araç kartları (reSM / rePOPS / reLARGE / rsXSA90: CPT, konteynerler, dwell, arka planda Rodeo batch araması ile work pool dağılımı, DURUM: PROBLEM / MASADA / REBİNLENİYOR / HAZIR ve masada süresi), 📍 Lokasyon kartları (tote'lar kat / bölgeye göre). Buffer Tracking'den ayrıldı (v11.9.0 tabanlı). v1.1.0: Araç kartlarının üstünde CPT'ye göre DURUM özeti (PROBLEM / MASADA / REBİNLENİYOR / HAZIR): kutuya tıklayınca sadece o araçlar gösterilir, araç adına tıklayınca kartına gider. v1.2.0: Özet sırası PROBLEM / REBİNLENİYOR / HAZIR / MASADA, daha büyük yazı, ortalama masada ve ortalama hazır bekleme süresi; araç kartı başlığı sadeleştirildi (tekrar eden bilgiler kaldırıldı). v1.2.1: Ortalama masada / hazır bekleme süreleri CPT başına değil, tüm araçlar için tek değer (özet üst satırı). v1.3.0: Yeni ⏱ Dwell kartları (process path başına tek kart, tote'lar dwell'e göre uzundan kısaya); varsayılan sıralama dwell uzun → kısa; görünüm sırası Araç / CPT / Lokasyon / Dwell.
+// @version      1.4.2
+// @description  Rodeo'nun tüm sayfalarında sağ kenarda "Pack Tracking" sekmesi. Panel açılınca tarama otomatik başlar. 🕒 CPT kartları (PickingPicked tote'ları + Last Location), 🚚 Araç kartları (reSM / rePOPS / reLARGE / rsXSA90: CPT, konteynerler, dwell, arka planda Rodeo batch araması ile work pool dağılımı, DURUM: PROBLEM / MASADA / REBİNLENİYOR / HAZIR ve masada süresi), 📍 Lokasyon kartları (tote'lar kat / bölgeye göre). Buffer Tracking'den ayrıldı (v11.9.0 tabanlı). v1.1.0: Araç kartlarının üstünde CPT'ye göre DURUM özeti (PROBLEM / MASADA / REBİNLENİYOR / HAZIR): kutuya tıklayınca sadece o araçlar gösterilir, araç adına tıklayınca kartına gider. v1.2.0: Özet sırası PROBLEM / REBİNLENİYOR / HAZIR / MASADA, daha büyük yazı, ortalama masada ve ortalama hazır bekleme süresi; araç kartı başlığı sadeleştirildi (tekrar eden bilgiler kaldırıldı). v1.2.1: Ortalama masada / hazır bekleme süreleri CPT başına değil, tüm araçlar için tek değer (özet üst satırı). v1.3.0: Yeni ⏱ Dwell kartları (process path başına tek kart, tote'lar dwell'e göre uzundan kısaya); varsayılan sıralama dwell uzun → kısa; görünüm sırası Araç / CPT / Lokasyon / Dwell. v1.4.0: Masadaki araçların MASASI (ManifestPending / Scanned satırlarının Outer Scannable ID'si) kartta ve özette gösterilir. v1.4.1: Özetteki durum kutusuna veya üst satırdaki duruma tıklayınca filtrelenen araç kartlarına otomatik kaydırır. v1.4.2: Etiketler netleştirildi: "Araçta kalan" ve "Batch toplamı".
 // @author       Suat Can Yasak
 // @match        https://rodeo-dub.amazon.com/*
 // @match        https://rodeo-iad.amazon.com/*
@@ -590,6 +590,9 @@
         #${ID}-vsum .vavg .avgc { display: inline-flex; align-items: baseline; gap: 8px; background: #fff; border: 2px solid; border-radius: 10px; padding: 5px 14px; font: 700 16px "Segoe UI", Arial, sans-serif; }
         #${ID}-vsum .vavg .avgc b { font-size: 21px; color: #0f172a; }
         #${ID}-vsum .vavg .avgc small { font: 600 13px Arial, sans-serif; color: #64748b; }
+        #${ID}-vehs .ch > .vf.st .sdesk { font: 700 15px "Segoe UI", Arial, sans-serif; background: rgba(255,255,255,.2); border: 1px solid rgba(255,255,255,.5); border-radius: 8px; padding: 1px 10px; white-space: nowrap; }
+        #${ID}-vehs .ch > .vf.st .sdesk b { display: inline; color: inherit; font: 800 16px Consolas, "Courier New", monospace; white-space: nowrap; }
+        #${ID}-vsum .bx .bnames span em { font-style: normal; margin-left: 5px; color: #334155; font-weight: 700; }
         #${ID}-vehs .card.flash { outline: 4px solid #f59e0b; outline-offset: 2px; transition: outline-color .3s; }
     `);
     GM_addStyle(`
@@ -1834,6 +1837,7 @@
         const ix = re => h.findIndex(x => re.test(x));
         const cWp = ix(/work pool/i), cQty = ix(/^quantity/i), cB = ix(/pick batch/i), cDw = ix(/dwell/i);
         const cShip = h.findIndex(x => /shipment id/i.test(x) && !/outer/i.test(x));
+        const cOutS = ix(/outer scannable/i);
         if (cWp < 0) return null;
         const out = [];
         for (const tr of table.querySelectorAll('tr')) {
@@ -1848,7 +1852,7 @@
             const wp = g(cWp);
             if (!wp) continue;
             const dm = cDw >= 0 ? durationMinutes(cleanDwell(g(cDw))) : Infinity;
-            out.push({ wp, qty: cQty >= 0 ? (parseInt(g(cQty).replace(/\D/g, ''), 10) || 1) : 1, ship: g(cShip), dwellMin: Number.isFinite(dm) ? dm : null });
+            out.push({ wp, qty: cQty >= 0 ? (parseInt(g(cQty).replace(/\D/g, ''), 10) || 1) : 1, ship: g(cShip), dwellMin: Number.isFinite(dm) ? dm : null, outer: g(cOutS) });
         }
         return out;
     }
@@ -1874,8 +1878,11 @@
             }
             for (const r of rows) {
                 let e = res.pools.get(r.wp);
-                if (!e) { e = { qty: 0, rows: 0, ships: new Set(), dMax: null, dMin: null }; res.pools.set(r.wp, e); }
+                if (!e) { e = { qty: 0, rows: 0, ships: new Set(), dMax: null, dMin: null, outers: new Map() }; res.pools.set(r.wp, e); }
                 e.qty += r.qty; e.rows++;
+                // Outer Scannable ID: ManifestPending / Scanned satırlarında MASA adı
+                const o = clean(r.outer);
+                if (o && o !== '-' && !VEH_RE.test(o) && !TOTE_RE.test(o)) e.outers.set(o, (e.outers.get(o) || 0) + r.qty);
                 if (r.ship && r.ship !== '-') e.ships.add(r.ship);
                 if (r.dwellMin != null && (e.dMax == null || r.dwellMin > e.dMax)) e.dMax = r.dwellMin;
                 if (r.dwellMin != null && (e.dMin == null || r.dwellMin < e.dMin)) e.dMin = r.dwellMin;
@@ -1962,6 +1969,9 @@
     //   ManifestPending yoksa Scanned / Packing'in en uzun dwell'i.
     const MANIFEST_RE = /ManifestPending/i;
     const SCANPACK_RE = /^(Scan|Pack)/i;
+    const DESKNAME_RE = /ManifestPending|^Scan/i;   // bu work pool'larda Outer Scannable ID = masa
+    const deskText = (desks, max = 3) => desks.slice(0, max).map(([o]) => o).join(', ') + (desks.length > max ? ` +${desks.length - max}` : '');
+    const deskTip = desks => desks.map(([o, q]) => `${o}: ${q} ürün`).join('\n');
     const VST = {
         problem: ['⚠ PROBLEM', '#dc2626'], desk: ['🧑‍💼 MASADA', '#6d28d9'], rebin: ['🔄 REBİNLENİYOR', '#db2777'],
         ready: ['✅ HAZIR', '#16a34a'], pick: ['⏳ TOPLANIYOR', '#ea580c'], other: ['❔ DİĞER', '#475569'],
@@ -1983,6 +1993,17 @@
                 if (e.dMin != null && (a.dMin == null || e.dMin < a.dMin)) a.dMin = e.dMin;
             });
         }
+        // MASA: ManifestPending / Scanned satırlarının Outer Scannable ID'si (Packing'de yazmaz)
+        const deskMap = new Map();
+        for (const b of batches) {
+            const r = VB.res.get(b);
+            if (!r || r.state !== 'ok') continue;
+            r.pools.forEach((e, wp) => {
+                if (!DESKNAME_RE.test(wp) || !e.outers) return;
+                e.outers.forEach((q, o) => deskMap.set(o, (deskMap.get(o) || 0) + q));
+            });
+        }
+        const desks = [...deskMap.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], undefined, { numeric: true }));
         const keys = [...agg.keys()];
         const has = re => keys.some(k => re.test(k));
         const maxOf = re => { let m = null; agg.forEach((a, k) => { if (re.test(k) && a.dMax != null && (m == null || a.dMax > m)) m = a.dMax; }); return m; };
@@ -2002,7 +2023,7 @@
         // HAZIR süresi: Sorted'daki EN KISA dwell = son ürün Sorted'a düştüğünden (araç tamamen hazır olduğundan) beri geçen süre
         let readyMin = null;
         if (key === 'ready') agg.forEach((a, k) => { if (/^Sorted/i.test(k) && a.dMin != null && (readyMin == null || a.dMin < readyMin)) readyMin = a.dMin; });
-        return { key, deskMin, deskSrc, readyMin, onDesk: mp || sp, wait, ok, err, n: batches.length, agg };
+        return { key, deskMin, deskSrc, readyMin, desks, onDesk: mp || sp, wait, ok, err, n: batches.length, agg };
     }
     // DURUM kutusunun içeriği
     function statusBoxHtml(st) {
@@ -2013,6 +2034,9 @@
             h += st.deskMin != null
                 ? `<span class="stt">${st.key === 'desk' ? '' : 'Masada '}${esc(fmtMin(st.deskMin))}<i>süredir masada (${esc(st.deskSrc)})</i></span>`
                 : '<span class="stn">masada, süre okunamadı (Dwell Time sütunu yok)</span>';
+            h += st.desks && st.desks.length
+                ? `<span class="sdesk" title="${esc('Masa (ManifestPending / Scanned → Outer Scannable ID):\n' + deskTip(st.desks))}">🖥 Masa <b>${esc(deskText(st.desks))}</b></span>`
+                : '<span class="stn" title="Packing\'te masa yazmaz; ManifestPending / Scanned olunca görünür">masa bilinmiyor (Packing)</span>';
         }
         if (st.key !== 'wait' && st.wait) h += `<span class="stn">(${st.wait} batch hâlâ aranıyor)</span>`;
         if (st.err && st.ok) h += `<span class="stn">(⚠ ${st.err} batch okunamadı)</span>`;
@@ -2030,7 +2054,7 @@
             const [bg, fg] = wpColor(wp);
             const tip = `${wp}: ${e.qty} ürün · ${e.rows} satır · ${e.ships.size} shipment${e.dMax != null ? ' · en uzun dwell ' + fmtMin(e.dMax) : ''}`;
             return `<span class="wpc${/NotYetPicked/i.test(wp) ? ' nyp' : ''}" style="background:${bg};color:${fg}" title="${esc(tip)}">${esc(shortPool(wp))}<b>${e.qty}</b></span>`;
-        }).join('') + `<span class="vbt" title="Batch'in Rodeo'daki toplam ürün adedi${r.partial ? ' (sayfa sınırı nedeniyle eksik)' : ''}">Σ ${r.qty}${r.partial ? '+' : ''}</span>`;
+        }).join('') + `<span class="vbt" title="Batch'in Rodeo'daki toplam ürün adedi${r.partial ? ' (sayfa sınırı nedeniyle eksik)' : ''}">Batch toplamı: ${r.qty}${r.partial ? '+' : ''}</span>`;
     }
 
     function vbRowHtml(b, inVeh, single) {
@@ -2040,7 +2064,7 @@
         let l1 = `<a class="vbid" href="${esc(batchSearchUrl(b))}" target="_blank" rel="noopener" title="Rodeo'da aç">Batch ${esc(b)}</a>` +
             `<span class="kv" title="Bu batch'in bu araçtaki ürün adedi"><small>Bu araçta</small>${inVeh} ürün</span>`;
         if (r && r.state === 'ok') l1 += `<span class="kv sk" style="background:${VST[st.key][1]}" title="${esc(DESK_TIP)}">${esc(VST[st.key][0])}</span>`;
-        if (st.deskMin != null) l1 += `<span class="kv desk" title="${esc(DESK_TIP)}"><small>Masada</small>${esc(fmtMin(st.deskMin))}</span>`;
+        if (st.deskMin != null) l1 += `<span class="kv desk" title="${esc(DESK_TIP)}"><small>Masada</small>${esc(fmtMin(st.deskMin))}${st.desks.length ? ` · 🖥 ${esc(deskText(st.desks, 2))}` : ''}</span>`;
         const l2 = vbPoolsHtml(r);
         return `<div class="vl1">${l1}</div><div class="vl2">${l2}</div>`;
     }
@@ -2173,7 +2197,8 @@
                 const color = VST[k][1];
                 const sel = fs && fs.st === k && fs.sec === g.sec;
                 const meta = !list.length ? '' : `<span>toplam ${qty} ürün</span>`;
-                const names = list.map(x => `<span data-vname="${esc(x.vi.name)}" title="${esc(x.vi.name)} · ${x.vi.qty} ürün${tOf(x) != null ? ` · ${tWord} ${fmtMin(tOf(x))}` : ''} · kartına git">${esc(x.vi.name)}${tOf(x) != null ? `<i style="color:${color}">${esc(fmtMin(tOf(x)))}</i>` : ''}</span>`).join('');
+                const dk = x => (k !== 'ready' && x.st.desks && x.st.desks.length ? deskText(x.st.desks, 1) : '');
+                const names = list.map(x => `<span data-vname="${esc(x.vi.name)}" title="${esc(x.vi.name)} · ${x.vi.qty} ürün${tOf(x) != null ? ` · ${tWord} ${fmtMin(tOf(x))}` : ''}${dk(x) ? ` · masa ${deskText(x.st.desks, 9)}` : ''} · kartına git">${esc(x.vi.name)}${tOf(x) != null ? `<i style="color:${color}">${esc(fmtMin(tOf(x)))}</i>` : ''}${dk(x) ? `<em>🖥 ${esc(dk(x))}</em>` : ''}</span>`).join('');
                 html += `<div class="bx${list.length ? '' : ' emp'}${sel ? ' sel' : ''}" data-vst="${k}" data-vsec="${esc(g.sec)}" title="${esc(VSUM_HINT[k])}" style="border-color:${color};background:color-mix(in srgb, ${color} 7%, #fff)">` +
                     `<div class="bt" style="color:${color}">${esc(VST[k][0])}<span class="bnum">${list.length}<small>araç</small></span></div>` +
                     (meta ? `<div class="bm">${meta}</div>` : '') +
@@ -2203,6 +2228,16 @@
         vehStFilter = vehStFilter && vehStFilter.st === f.st && vehStFilter.sec === f.sec ? null : f;
         applyVehFilter();
         paintVehSummary();
+        if (vehStFilter) scrollToFiltered();
+    }
+    // Filtre uygulanınca: ilk görünen araç kartının bölümüne (CPT başlığı) kaydır, filtrelenen kartları kısa süre işaretle
+    function scrollToFiltered() {
+        const shown = vehList.filter(g => g.el.style.display !== 'none');
+        if (!shown.length) return;
+        const sec = vehSecs.find(x => x.cards.includes(shown[0].el));
+        (sec ? sec.el : shown[0].el).scrollIntoView({ behavior: 'smooth', block: 'start' });
+        shown.forEach(g => g.el.classList.add('flash'));
+        setTimeout(() => shown.forEach(g => g.el.classList.remove('flash')), 1600);
     }
 
     function buildVehCards() {
@@ -2314,7 +2349,7 @@
                         <div class="vf st s-${vehStatus(bIds).key}" title="${esc(DESK_TIP)}">${statusBoxHtml(vehStatus(bIds))}</div>
                         <div class="vline">
                             <span title="${esc(bIds.map(b => `Batch ${b}: araçta ${x.bq.get(b)} ürün`).join('\n'))}">📦 Batch <b class="mono">${bTxt}</b></span>
-                            <span title="Araçta (konteynerlerde) okunan ürün ve shipment sayısı">🚚 <b>${x.qty}</b> ürün · <b>${x.ships.size}</b> shipment</span>
+                            <span title="Aracın içinde (konteynerlerde) şu an duran ürün ve shipment sayısı = alttaki tablonun toplamı">🚚 Araçta kalan: <b>${x.qty}</b> ürün · <b>${x.ships.size}</b> shipment</span>
                             <span title="Aracın batch'lerinin en uzun dwell'i (taramada okunan aşamalar + Rodeo'daki tüm work pool'lar)">⏱ en uzun dwell <b class="vmxw">${hMax != null ? esc(fmtMin(hMax)) : '–'}</b></span>
                         </div>
                     </div>
