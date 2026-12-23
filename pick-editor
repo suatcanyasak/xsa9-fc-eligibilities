@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC Eligibility - Picker Atama Editörü
 // @namespace    local.fceligibility.editor
-// @version      7.50
+// @version      7.52
 // @description  Pick Editor sayfası + Rodeo mevcut iş kat kırılımı + workforce kat atama kırılımı + "Atamayı dağıt" + karşılaştırmalı (mevcut / değişiklik sonrası) matris + Picking Console üzerinden picker'lara mesaj gönderme (CUSTOMER / FRACS / TRANSFER / OTHER path'leri ve cluster'lar işaretlenebilir)
 // @match        https://fc-eligibility-website.eu.aftx.amazonoperations.app/*
 // @match        https://rodeo.eu.aftx.amazonoperations.app/*/ExSD*
@@ -2067,6 +2067,8 @@
     h += '<div class="fe-note">PickingNotYetPicked\'teki MultiSmallMPPB, MultiNonSort, HOV, HOV Large, GiftWrap ve GiftWrapSingles batch\'leri (CPT filtresinden bağımsız). Status / Picker: Picking Console (batch-info + In Scanner). Buffer: RebinBuffered\'daki cvBUFFER… adı, bulunamazsa Any Buffer. Max Pick Dwell: batch\'in toplanmamış (PickingNotYetPicked) ürünlerindeki en uzun dwell (1 saat ↑ sarı, 2 saat ↑ kırmızı). Sütun başlığına tıklayınca sıralanır.</div>';
     const sc = box.closest('.fe-panes'), top = sc ? sc.scrollTop : 0;
     box.innerHTML = h;
+    // v7.52: path başlığı ve sütun başlığı birlikte üstte kalır: sütun başlığı, path başlığının hemen altına yapışır
+    const gh = box.querySelector('.fe-btgh'); if (gh && gh.offsetHeight) box.style.setProperty('--bth', gh.offsetHeight + 'px');
     if (sc) sc.scrollTop = top;
   }
 
@@ -3058,16 +3060,16 @@ ${GROUP_KEYS.map(k => `#fe-wrap.hide-${k} .gr-${k}{display:none}`).join('\n')}
 .fe-wl .urgb{font-size:11px}
 .whyu{display:inline-flex;align-items:center;margin-left:3px;font-size:12px;line-height:1;cursor:help;flex:none}
 #fe-wfsetbox{display:block !important;overflow-x:auto}
-.fe-btg{border:1px solid var(--c-line);border-radius:8px;overflow:hidden;background:#fff}
+.fe-btg{border:1px solid var(--c-line);border-radius:8px;background:#fff;width:max-content;min-width:100%;box-sizing:border-box}
 .fe-btg+.fe-btg{margin-top:10px}
-.fe-btgh{padding:7px 10px;font-size:12px;color:#334155;background:var(--c-head);border-bottom:1px solid var(--c-line)}
+.fe-btgh{padding:7px 10px;font-size:12px;color:#334155;background:var(--c-head);border-bottom:1px solid var(--c-line);position:sticky;top:-10px;z-index:4;border-radius:8px 8px 0 0}
 .fe-btgh b{font-size:13px;color:var(--c-txt)}
 .fe-btgh .v{color:var(--c-ok);font-weight:700}
 .fe-btgh .y{color:var(--c-err);font-weight:700}
-.fe-btbox{overflow-x:auto}
+.fe-btbox{overflow:visible}
 .fe-bt{width:100%;border-collapse:collapse}
 .fe-bt th,.fe-bt td{border:1px solid var(--c-line2);padding:4px 5px;text-align:center;font-size:12px;white-space:nowrap}
-.fe-bt thead th{background:var(--c-head);font-size:10.5px;color:#334155;position:sticky;top:0;z-index:1}
+.fe-bt thead th{background:var(--c-head);font-size:10.5px;color:#334155;position:sticky;top:calc(var(--bth, 31px) - 10px);z-index:3;box-shadow:inset 0 -1px 0 var(--c-line2)}
 .fe-bt th.sth{cursor:pointer;user-select:none}
 .fe-bt th.sth:hover{color:var(--c-pri)}
 .fe-bt th.sth.on{color:var(--c-pri);background:#e0e9ff}
