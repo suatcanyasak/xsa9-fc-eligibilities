@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Rodeo Buffer Tracking [ExSD paneli + ItemList sütunu]
 // @namespace    rodeo-tote-last-location
-// @version      12.4.0
-// @description  Buffer kartları (cvBUFFERA). v12.4.0: Auto Dwelling kaldırıldı. v12.3.0: ⏱ Dwell kartları görünümü (process path başına tek kart, PickingPicked tote'ları dwell'e göre uzundan kısaya). v12.2.0: Özetteki buffer adına tıklayınca o karta, özet kutusuna / görünüm butonuna / uyarı filtresine tıklayınca filtrelenen kartlara otomatik kaydırır. v12.1.0: Toplanmayan ürün şeritleri kaldırıldı; panel açılınca tarama otomatik başlar. v12.0.0: CPT kartları, Araç kartları ve Lokasyon kartları ayrı "Pack Tracking" scriptine taşındı. 5 Process Path'in (PPMultiSmallMPPB, PPMultiNonSort, PPSingles, PPGiftWrap, PPGiftWrapSingles) PickingPicked tote'larını Inventory History'de paralel arar, en son hareketin Old Bin'ini "Last Location" yazar. ItemList sayfasında "Last Location" sütunu ekler. SIFIRLA / ATAMA YAP uyarıları. v11.1.0: Buffer kategorileri (HAZIR / TOPLAMASI BİTEN / DEVAM EDEN) için process path'e göre ayrılmış özet alanı eklendi (kart/ürün/tote sayıları, buffer adları; tıklayınca ilgili görünüme geçer). v11.0.0: "Buffer Tracking" sekmesi Rodeo'nun TÜM sayfalarında sağ kenarda görünür; ExSD dışı sayfalarda pool linkleri ExSD sayfası arka planda okunarak alınır. Script başka scripte bağımlı DEĞİL (picker verisi picking-console'dan kendi isteğiyle alınır). Panel sağdan sola kayar; başka sekmeye tıklanınca / aynı sekmeye tekrar tıklanınca / Esc ile kapanır. v11.1.1: TRANSSHIPMENTS görünümündeki ExSD adresi 'son ExSD' olarak hatırlanmaz. v11.2.0: Buffer kartlarında toplanmamış shipment'lara bağlı toplanan ürün adetleri gösterilir (satır rozeti, grup başlığı, kalan ürünler başlığı, kart sayacı). v11.5.0: Bağlı tote kontrolü: sıfırlanacak shipment'ın toplanmış ürünlerinin bulunduğu tote'lardaki BAŞKA shipment'lara ait ürünler de listelenir ve "⚠ DOLAYLI" ile işaretlenir.
+// @version      12.5.0
+// @description  Buffer kartları (cvBUFFERA). v12.5.0: Auto Dwelling kaldırıldı. v12.4.0: Tote'lar Sortation Dashboard API'sinde de kontrol edilir (batch-buffer/batch-details): Sortation'da Buffered olan tote RebinBuffered gösterilir (Rodeo InTransit olsa bile), Sortation'da buffered değilse Rodeo durumu. v12.3.0: ⏱ Dwell kartları görünümü (process path başına tek kart, PickingPicked tote'ları dwell'e göre uzundan kısaya). v12.2.0: Özetteki buffer adına tıklayınca o karta, özet kutusuna / görünüm butonuna / uyarı filtresine tıklayınca filtrelenen kartlara otomatik kaydırır. v12.1.0: Toplanmayan ürün şeritleri kaldırıldı; panel açılınca tarama otomatik başlar. v12.0.0: CPT kartları, Araç kartları ve Lokasyon kartları ayrı "Pack Tracking" scriptine taşındı. 5 Process Path'in (PPMultiSmallMPPB, PPMultiNonSort, PPSingles, PPGiftWrap, PPGiftWrapSingles) PickingPicked tote'larını Inventory History'de paralel arar, en son hareketin Old Bin'ini "Last Location" yazar. ItemList sayfasında "Last Location" sütunu ekler. SIFIRLA / ATAMA YAP uyarıları. v11.1.0: Buffer kategorileri (HAZIR / TOPLAMASI BİTEN / DEVAM EDEN) için process path'e göre ayrılmış özet alanı eklendi (kart/ürün/tote sayıları, buffer adları; tıklayınca ilgili görünüme geçer). v11.0.0: "Buffer Tracking" sekmesi Rodeo'nun TÜM sayfalarında sağ kenarda görünür; ExSD dışı sayfalarda pool linkleri ExSD sayfası arka planda okunarak alınır. Script başka scripte bağımlı DEĞİL (picker verisi picking-console'dan kendi isteğiyle alınır). Panel sağdan sola kayar; başka sekmeye tıklanınca / aynı sekmeye tekrar tıklanınca / Esc ile kapanır. v11.1.1: TRANSSHIPMENTS görünümündeki ExSD adresi 'son ExSD' olarak hatırlanmaz. v11.2.0: Buffer kartlarında toplanmamış shipment'lara bağlı toplanan ürün adetleri gösterilir (satır rozeti, grup başlığı, kalan ürünler başlığı, kart sayacı). v11.5.0: Bağlı tote kontrolü: sıfırlanacak shipment'ın toplanmış ürünlerinin bulunduğu tote'lardaki BAŞKA shipment'lara ait ürünler de listelenir ve "⚠ DOLAYLI" ile işaretlenir.
 // @author       Suat Can Yasak
 // @match        https://rodeo-dub.amazon.com/*
 // @match        https://rodeo-iad.amazon.com/*
@@ -25,6 +25,9 @@
 // @connect      picking-console.eu.picking.aft.a2z.com
 // @connect      picking-console.na.picking.aft.a2z.com
 // @connect      picking-console.jp.picking.aft.a2z.com
+// @connect      flow-sortation-dashboard.eu.aftx.amazonoperations.app
+// @connect      flow-sortation-dashboard.na.aftx.amazonoperations.app
+// @connect      flow-sortation-dashboard.jp.aftx.amazonoperations.app
 // @run-at       document-end
 // ==/UserScript==
 
@@ -772,6 +775,7 @@
         #${ID}-bsum .bs .bnames span.hp { border-color: #7c3aed; color: #5b21b6; }
         #${ID}-bsum .bs .bnames span[data-bname] { cursor: pointer; }
         #${ID}-bsum .bs .bnames span[data-bname]:hover { background: #e0e7ff; }
+        #${ID}-bufs .chip.stx, #${ID}-dwells .chip.stx { background: #0e7490; color: #fff; margin-left: 4px; font-size: 11px; padding: 1px 7px; }
         #${ID}-bufs .card.flash { outline: 4px solid #f59e0b; outline-offset: 2px; }
         #${ID}-bsum .bs .bnames span i { font-style: normal; color: #c2410c; margin-left: 3px; }
         #${ID}-bsum .bs .bnone { color: #94a3b8; font: 400 13px Arial, sans-serif; }
@@ -2257,7 +2261,10 @@
         }
         rowById = new Map();
         rows.forEach(r => rowById.set(panelKey(r.scanId), r));
+        sortReset();
         buildTable(errors);
+        // Buffer kartlarındaki PickingPicked tote'larının batch'leri Sortation'da kontrol edilir (arka planda)
+        sortRequest([...new Set(rows.filter(r => r.bufs && r.bufs.length && r.batch && r.batch !== '-').map(r => r.batch))]);
         updateSummary();
     }
 
@@ -2313,9 +2320,8 @@
         const c = tr.cells;
         c[0].textContent = r.scanId;
         c[0].title = `Shipment: ${r.shipId}`;
-        const [sbg, sfg] = poolColor(r.workPool);
-        c[2].innerHTML = `<span class="chip" style="background:${sbg};color:${sfg}">${esc(shortPool(r.workPool))}</span>`;
-        c[2].title = r.workPool;
+        c[2].innerHTML = stChipHtml(r);
+        c[2].title = stChipTitle(r);
         c[3].textContent = r.dwellRaw;
         paintLocCell(tr, r.res || Loc.get(panelKey(r.scanId)));
         return tr;
@@ -2714,13 +2720,15 @@
                 if (isHotpick(b.batch, b.pps)) { hotTotal += n; hotBatches++; continue; }
                 remTotal += n; if (n) remBatches++;
             }
-            const pickedCnt = batches.reduce((n, b) => n + (byNorm.get(normB(b.batch)) || []).length, 0);
+            // Sortation'da Buffered olan tote'lar PickingPicked'te bekliyor sayılmaz
+            const pickedCnt = batches.reduce((n, b) => n + (byNorm.get(normB(b.batch)) || []).filter(r => !sortBuf(r)).length, 0);
+            const stBufCnt = batches.reduce((n, b) => n + (byNorm.get(normB(b.batch)) || []).filter(sortBuf).length, 0);
             // HAZIR = toplama bitti VE PickingPicked'te tote kalmadı
             const pstat = !bufRemainOk ? 'unk' : (remTotal ? 'run' : (pickedCnt ? 'done' : 'ready'));
             const pstatHtml = pstat === 'ready' && hotBatches
                 ? `<div class="pstat ready">🚀 HAZIR · 🔥 HOTPICK · NYP'de görünen ${hotTotal} ürün hotpick olmuş</div>`
                 : pstat === 'ready'
-                ? '<div class="pstat ready">🚀 HAZIR · toplama bitti, PickingPicked tote yok</div>'
+                ? `<div class="pstat ready">🚀 HAZIR · toplama bitti, ${stBufCnt ? `tote'lar Sortation'da buffered (${stBufCnt} tote)` : 'PickingPicked tote yok'}</div>`
                 : pstat === 'done' && hotBatches
                 ? `<div class="pstat done">✅ TOPLAMA BİTTİ · 🔥 HOTPICK · NYP'de görünen ${hotTotal} ürün hotpick'lenmiş</div>`
                 : pstat === 'done'
@@ -2781,7 +2789,7 @@
                 const head = document.createElement('tr');
                 const hot = isHotpick(b.batch, b.pps);
                 const bRem = bufRemainOk ? (hot ? 0 : (bufRemain.get(normB(b.batch)) || 0)) : null;
-                const bReady = bRem === 0 && !totes.length;
+                const bReady = bRem === 0 && !totes.filter(r => !sortBuf(r)).length;
                 head.className = 'bh' + (bRem === null ? '' : bRem ? ' run' : (bReady ? ' ready' : ' done'));
                 const pk = bRem === null ? '' : hot ? `<span class="pk hot">🔥 HOTPICK${bReady ? ' · HAZIR' : ''}</span>` : bRem ? `<span class="pk run">⏳ ${bRem} ürün kaldı</span>` : (bReady ? '<span class="pk ready">🚀 HAZIR</span>' : '<span class="pk done">✅ Toplama bitti</span>');
                 head.innerHTML = `<td colspan="4">Batch ${esc(b.batch)}${batches.length > 1 ? ` · ${totes.length} tote · <b>Toplam ${batchTotal(b.batch)} ürün</b>${pk}` : (hot ? ' <span class="pk hot">🔥 HOTPICK</span>' : '')}<div class="wmeta">${warnHtml(batchWarn(b.batch))}</div></td>`;
@@ -2916,9 +2924,8 @@
         const c = tr.cells;
         c[0].innerHTML = `${esc(r.scanId)}<br><span class="tcpt" data-ts="${r.cptTs}">CPT ${esc(fmtCpt(r.cptRaw))}</span>`;
         c[0].title = `Shipment: ${r.shipId}\nProcess Path: ${r.pp}\nCPT: ${r.cptRaw}${r.batch && r.batch !== '-' ? '\nBatch: ' + r.batch : ''}`;
-        const [sbg, sfg] = poolColor(r.workPool);
-        c[2].innerHTML = `<span class="chip" style="background:${sbg};color:${sfg}">${esc(shortPool(r.workPool))}</span>`;
-        c[2].title = r.workPool;
+        c[2].innerHTML = stChipHtml(r);
+        c[2].title = stChipTitle(r);
         c[3].textContent = r.dwellRaw;
         paintLocCell(tr, r.res || Loc.get(panelKey(r.scanId)));
         return tr;
@@ -3134,6 +3141,7 @@
             (pend ? `<span>${pend} aranıyor</span>` : '') +
             (realBufs.length && bufRemainOk ? `<span class="g">${realBufs.filter(g => g.status === 'done' || g.status === 'ready').length}/${realBufs.length} buffer toplandı</span><span class="g">${realBufs.filter(g => g.status === 'ready').length} hazır</span>` : '') +
             (bufList.some(g => g.nobuf) ? `<span title="Buffer'ı olmayan PPMultiNonSort batch kartı">${bufList.filter(g => g.nobuf).length} buffer'sız batch</span>` : '') +
+            sortSumHtml() +
             (bufList.some(g => g.hot) ? `<span style="background:#7c3aed;font-weight:700" title="Active/Ready listesinde olmayan, NYP ürünü hotpick'lenmiş buffer kartı">🔥 ${bufList.filter(g => g.hot).length} hotpick</span>` : '') +
             (wv.sif ? `<span style="background:#d71920;font-weight:700" title="SIFIRLA uyarısı olan kart">${wv.sif} SIFIRLA</span>` : '') +
             (wv.ata ? `<span style="background:#1d7a46;font-weight:700" title="ATAMA YAP uyarısı olan kart">${wv.ata} ATAMA YAP</span>` : '') +
@@ -3172,6 +3180,114 @@
             refreshSoon();
         });
     }
+
+    // ==============================================================
+    // SORTATION KONTROLÜ
+    // Tote'lar Rodeo ile Sortation Dashboard'da farklı durumda olabilir (Rodeo: InTransit, Sortation: Buffered).
+    // Buffer kartlarındaki PickingPicked tote'larının batch'leri Sortation API'sinde sorgulanır:
+    //   GET https://flow-sortation-dashboard.<region>.aftx.amazonoperations.app/<FC>/batch-buffer/batch-details/<batchID>
+    //   -> { batchInfo: { bufferedTotes: [...], pickedTotes: [...], bufferScannableID, ... } }
+    //   - Sortation'da Buffered -> tote RebinBuffered gösterilir (Rodeo durumu ne olursa olsun)
+    //   - Sortation'da Not Yet Buffered (picked ama buffered değil) / bulunamadı -> Rodeo durumu gösterilir
+    // ==============================================================
+    const SORT_ON = true;
+    const SORT_CONCURRENCY = 4;
+    const sortApiUrl = b => `https://flow-sortation-dashboard.${region2}.aftx.amazonoperations.app/${encodeURIComponent(fcName)}/batch-buffer/batch-details/${encodeURIComponent(b)}`;
+
+    function sortFetch(b) {
+        return new Promise((resolve, reject) => {
+            GM_xmlhttpRequest({
+                method: 'GET', url: sortApiUrl(b), timeout: 20000, anonymous: false,
+                headers: { Accept: 'application/json, */*' },
+                onload: r => {
+                    const t = String(r.responseText || '');
+                    if (r.status === 401 || r.status === 403 || /^\s*</.test(t)) { reject(new Error('OTURUM')); return; }
+                    if (r.status === 404) { resolve(null); return; }
+                    if (r.status < 200 || r.status >= 300) { reject(new Error('HTTP ' + r.status)); return; }
+                    let j = null;
+                    try { j = JSON.parse(t); } catch (e) { reject(new Error('JSON değil')); return; }
+                    const bi = (j && (j.batchInfo || j)) || {};
+                    const buffered = (Array.isArray(bi.bufferedTotes) ? bi.bufferedTotes : []).map(clean).filter(Boolean);
+                    const picked = (Array.isArray(bi.pickedTotes) ? bi.pickedTotes : []).map(clean).filter(Boolean);
+                    const bs = new Set(buffered);
+                    resolve({ buffered, picked, notYet: picked.filter(x => !bs.has(x)), buffer: clean(bi.bufferScannableID || ''), status: clean(bi.bufferStatus || '') });
+                },
+                onerror: () => reject(new Error('bağlantı hatası')),
+                ontimeout: () => reject(new Error('zaman aşımı'))
+            });
+        });
+    }
+
+    const ST = { gen: 0, total: 0, done: 0, ok: 0, err: 0, auth: false, state: '', renderT: null };
+    let stTote = new Map();   // tote -> 'buffered' | 'notYet' (Sortation'a göre)
+    const sortBuf = r => !!r && stTote.get(r.scanId) === 'buffered';
+
+    function sortReset() {
+        ST.gen++;
+        ST.total = ST.done = ST.ok = ST.err = 0;
+        ST.auth = false; ST.state = '';
+        stTote = new Map();
+    }
+
+    function sortRenderSoon() {
+        if (ST.renderT) return;
+        ST.renderT = setTimeout(() => { ST.renderT = null; if (overlay && overlay.querySelector(`#${ID}-bufs`)) renderBody(); }, 600);
+    }
+
+    // Buffer kartlarındaki PickingPicked tote'larının batch'lerini Sortation'da sorgula
+    async function sortRequest(batches) {
+        sortReset();
+        if (!SORT_ON || !batches.length) return;
+        const gen = ST.gen;
+        ST.total = batches.length; ST.state = 'run';
+        const q = batches.slice();
+        let changed = false;
+        const worker = async () => {
+            for (let b; (b = q.shift());) {
+                if (gen !== ST.gen) return;
+                try {
+                    const res = await sortFetch(b);
+                    if (gen !== ST.gen) return;
+                    ST.ok++;
+                    if (res) {
+                        res.notYet.forEach(t => { if (!stTote.has(t)) stTote.set(t, 'notYet'); });
+                        res.buffered.forEach(t => { stTote.set(t, 'buffered'); changed = true; });
+                    }
+                } catch (e) {
+                    if (gen !== ST.gen) return;
+                    ST.err++;
+                    if (e.message === 'OTURUM') { ST.auth = true; q.length = 0; }
+                    if (DEBUG) console.warn(`[${ID}] Sortation batch ${b}: ${e.message}`);
+                }
+                ST.done++;
+                if (overlay) updateSummary();
+            }
+        };
+        await Promise.all(Array.from({ length: Math.min(SORT_CONCURRENCY, batches.length) }, worker));
+        if (gen !== ST.gen) return;
+        ST.state = ST.ok ? (ST.err ? 'partial' : 'done') : 'err';
+        if (DEBUG) console.log(`[${ID}] Sortation: ${ST.ok}/${ST.total} batch okundu, ${[...stTote.values()].filter(v => v === 'buffered').length} tote buffered`);
+        if (changed) sortRenderSoon(); else if (overlay) updateSummary();
+    }
+
+    function sortSumHtml() {
+        if (!ST.state) return '';
+        const nb = rows.filter(sortBuf).length;
+        if (ST.state === 'run') return `<span style="background:#0e7490" title="Sortation Dashboard'da batch'ler sorgulanıyor">🔀 Sortation: ${ST.done}/${ST.total} batch…</span>`;
+        if (ST.state === 'err') return `<span style="background:#dc2626" title="${ST.auth ? "Sortation oturumu yok: flow-sortation-dashboard'u bir kez açıp giriş yap, sonra yeniden tara" : 'Sortation API yanıt vermedi'}">🔀 Sortation okunamadı${ST.auth ? ' (oturum)' : ''}</span>`;
+        return `<span style="background:#0e7490" title="Rodeo'da PickingPicked görünüp Sortation'da Buffered olan tote'lar RebinBuffered gösterilir">🔀 Sortation: ${nb} tote buffered${ST.state === 'partial' ? ` (${ST.err} batch okunamadı)` : ''}</span>`;
+    }
+
+    // Durum çipi: Sortation'da Buffered ise RebinBuffered (+ 🔀 işareti), değilse Rodeo durumu
+    function stChipHtml(r) {
+        if (sortBuf(r)) {
+            const [bg, fg] = poolColor('RebinBuffered');
+            return `<span class="chip" style="background:${bg};color:${fg}">RebinBuffered</span><span class="chip stx">🔀 Sortation</span>`;
+        }
+        const [sbg, sfg] = poolColor(r.workPool);
+        return `<span class="chip" style="background:${sbg};color:${sfg}">${esc(shortPool(r.workPool))}</span>`;
+    }
+    const stChipTitle = r => (sortBuf(r) ? `Sortation: Buffered · Rodeo: ${r.workPool}` : r.workPool);
 
     // ==============================================================
     // START
