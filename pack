@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Rodeo Pack Tracking [CPT + Araç + Lokasyon kartları]
 // @namespace    rodeo-pack-tracking
-// @version      1.4.2
-// @description  Rodeo'nun tüm sayfalarında sağ kenarda "Pack Tracking" sekmesi. Panel açılınca tarama otomatik başlar. 🕒 CPT kartları (PickingPicked tote'ları + Last Location), 🚚 Araç kartları (reSM / rePOPS / reLARGE / rsXSA90: CPT, konteynerler, dwell, arka planda Rodeo batch araması ile work pool dağılımı, DURUM: PROBLEM / MASADA / REBİNLENİYOR / HAZIR ve masada süresi), 📍 Lokasyon kartları (tote'lar kat / bölgeye göre). Buffer Tracking'den ayrıldı (v11.9.0 tabanlı). v1.1.0: Araç kartlarının üstünde CPT'ye göre DURUM özeti (PROBLEM / MASADA / REBİNLENİYOR / HAZIR): kutuya tıklayınca sadece o araçlar gösterilir, araç adına tıklayınca kartına gider. v1.2.0: Özet sırası PROBLEM / REBİNLENİYOR / HAZIR / MASADA, daha büyük yazı, ortalama masada ve ortalama hazır bekleme süresi; araç kartı başlığı sadeleştirildi (tekrar eden bilgiler kaldırıldı). v1.2.1: Ortalama masada / hazır bekleme süreleri CPT başına değil, tüm araçlar için tek değer (özet üst satırı). v1.3.0: Yeni ⏱ Dwell kartları (process path başına tek kart, tote'lar dwell'e göre uzundan kısaya); varsayılan sıralama dwell uzun → kısa; görünüm sırası Araç / CPT / Lokasyon / Dwell. v1.4.0: Masadaki araçların MASASI (ManifestPending / Scanned satırlarının Outer Scannable ID'si) kartta ve özette gösterilir. v1.4.1: Özetteki durum kutusuna veya üst satırdaki duruma tıklayınca filtrelenen araç kartlarına otomatik kaydırır. v1.4.2: Etiketler netleştirildi: "Araçta kalan" ve "Batch toplamı".
+// @version      1.5.0
+// @description  Rodeo'nun tüm sayfalarında sağ kenarda "Pack Tracking" sekmesi. Panel açılınca tarama otomatik başlar. 🕒 CPT kartları (PickingPicked tote'ları + Last Location), 🚚 Araç kartları (reSM / rePOPS / reLARGE / rsXSA90: CPT, konteynerler, dwell, arka planda Rodeo batch araması ile work pool dağılımı, DURUM: PROBLEM / MASADA / REBİNLENİYOR / HAZIR ve masada süresi), 📍 Lokasyon kartları (tote'lar kat / bölgeye göre). Buffer Tracking'den ayrıldı (v11.9.0 tabanlı). v1.1.0: Araç kartlarının üstünde CPT'ye göre DURUM özeti (PROBLEM / MASADA / REBİNLENİYOR / HAZIR): kutuya tıklayınca sadece o araçlar gösterilir, araç adına tıklayınca kartına gider. v1.2.0: Özet sırası PROBLEM / REBİNLENİYOR / HAZIR / MASADA, daha büyük yazı, ortalama masada ve ortalama hazır bekleme süresi; araç kartı başlığı sadeleştirildi (tekrar eden bilgiler kaldırıldı). v1.2.1: Ortalama masada / hazır bekleme süreleri CPT başına değil, tüm araçlar için tek değer (özet üst satırı). v1.3.0: Yeni ⏱ Dwell kartları (process path başına tek kart, tote'lar dwell'e göre uzundan kısaya); varsayılan sıralama dwell uzun → kısa; görünüm sırası Araç / CPT / Lokasyon / Dwell. v1.4.0: Masadaki araçların MASASI (ManifestPending / Scanned satırlarının Outer Scannable ID'si) kartta ve özette gösterilir. v1.4.1: Özetteki durum kutusuna veya üst satırdaki duruma tıklayınca filtrelenen araç kartlarına otomatik kaydırır. v1.4.2: Etiketler netleştirildi: "Araçta kalan" ve "Batch toplamı". v1.5.0: ItemList sayfasında "Last Location" sütunu (tote'ların son adresi; Buffer Tracking de yüklüyse sütunu sadece ilk çalışan ekler).
 // @author       Suat Can Yasak
 // @match        https://rodeo-dub.amazon.com/*
 // @match        https://rodeo-iad.amazon.com/*
@@ -46,6 +46,7 @@
     const ENDPOINT_CANDIDATES = ['inventory-history', 'inventoryhistory', 'inventory_history', 'inventory', 'history', 'inventoryHistory'];
     const TTL_FOUND_MS = 10 * 60 * 1000;  // bulunan lokasyon cache süresi
     const TTL_NF_MS = 2 * 60 * 1000;      // bulunamayanlar cache süresi
+    const AUTO_START_ITEMLIST = true;     // ItemList açılınca Last Location sütunu için otomatik ara
     const MAX_PAGES = 60;                 // panel taramasında pool başına max sayfa
     const SCAN_CONCURRENCY = 4;
     const PAGE_SIZE = 200;                // Inventory History sayfa boyutu (inventory-history-more)
@@ -1090,6 +1091,133 @@
     // Öncelik değeri: seçili (öncelikli) CPT = en başta; sonra CPT zamanı; eşitlikte process path sırası.
     const prioValue = (selected, cptTs, pp) =>
         (selected ? 0 : 1) * 1e14 + (Number.isFinite(cptTs) ? cptTs : 9e13) + ppRank(pp);
+
+    // ==============================================================
+    // ITEMLIST: "Last Location" sütunu
+    // ==============================================================
+    async function runItemList() {
+        // Buffer Tracking ve Pack Tracking ikisi de yüklüyse sütunu sadece ilk çalışan ekler (çift sütun / çift sorgu olmasın)
+        const root = document.documentElement;
+        if (root.dataset.aftLastLoc && root.dataset.aftLastLoc !== ID) { console.log(`[${ID}] Last Location sütunu ${root.dataset.aftLastLoc} tarafından ekleniyor, atlandı`); return; }
+        root.dataset.aftLastLoc = ID;
+        const table = document.querySelector('.result-table');
+        const headerRow = table && table.querySelector('thead tr');
+        if (!headerRow) { diagnostic('ItemList tablosu bulunamadı', true); return; }
+
+        const headers = Array.from(headerRow.children);
+        const scanCols = headers
+            .map((h, i) => (/scannable id/i.test(clean(h.textContent)) ? i : -1))
+            .filter(i => i >= 0);
+        if (!scanCols.length) {
+            diagnostic('Scannable ID sütunu yok. Rodeo Columns bölümünden etkinleştirip sayfayı yenile.', true);
+            return;
+        }
+        const ppIdx = headers.findIndex(h => /process path/i.test(clean(h.textContent)));
+        const cptIdx = headers.findIndex(h => /expected ship/i.test(clean(h.textContent)));
+
+        let lastIdx = headers.findIndex(h => clean(h.textContent).toLowerCase().startsWith('last location'));
+        let th;
+        if (lastIdx >= 0) th = headers[lastIdx];
+        else {
+            th = document.createElement('th');
+            th.textContent = 'Last Location';
+            headerRow.appendChild(th);
+            lastIdx = headerRow.children.length - 1;
+        }
+        th.classList.add(`${ID}-sortable`);
+        th.title = 'Sıralamak için tıklayın';
+        th.textContent = 'Last Location ↕';
+
+        const shipIdx = headers.findIndex(h => /shipment id/i.test(clean(h.textContent)) && !/outer/i.test(clean(h.textContent)));
+        const byId = new Map(); // tote+shipment -> [td]
+        const prioMap = new Map();
+        for (const tr of table.querySelectorAll('tbody tr')) {
+            let td = tr.children[lastIdx];
+            if (!td || td.tagName.toLowerCase() !== 'td') {
+                td = document.createElement('td');
+                tr.appendChild(td);
+            }
+            td.className = '';
+            td.textContent = '';
+            const ppTxt = ppIdx >= 0 ? clean(tr.children[ppIdx] && tr.children[ppIdx].textContent) : '';
+            if (ppIdx >= 0 && !isAllowedPp(ppTxt)) continue;
+            let tote = '';
+            for (const ci of scanCols) {
+                const v = clean(tr.children[ci] && tr.children[ci].textContent);
+                if (TOTE_RE.test(v)) { tote = v; break; }
+            }
+            if (!tote) continue;
+            const shipId = shipIdx >= 0 && tr.children[shipIdx] ? clean(tr.children[shipIdx].textContent) : '';
+            const key = locKey(tote, shipId);
+            td.dataset.tote = tote;
+            td.dataset.shipment = shipId;
+            if (!byId.has(key)) byId.set(key, []);
+            byId.get(key).push(td);
+            const cts = cptIdx >= 0 ? cptTime(clean(tr.children[cptIdx] && tr.children[cptIdx].textContent)) : Infinity;
+            const pv = prioValue(false, cts, ppTxt);
+            if (!prioMap.has(key) || pv < prioMap.get(key)) prioMap.set(key, pv);
+        }
+
+        if (!byId.size) { diagnostic(`Bu sayfada istenen process path'lerde ${TOTE_RE.source} ile başlayan tote yok`); return; }
+        Loc.setPrio(key => (prioMap.has(key) ? prioMap.get(key) : 9e15));
+
+        const paint = key => {
+            const r = Loc.get(key);
+            for (const td of byId.get(key) || []) {
+                td.textContent = locText(r);
+                td.className = `${ID}-cell ${locClass(r)}`;
+                td.dataset.sort = (locOf(r) || 'zzzz').toLowerCase();
+                td.title = locTitle(r);
+            }
+        };
+        const t0 = Date.now();
+        let itemDoneMs = null;
+        const progress = () => {
+            let done = 0;
+            for (const id of byId.keys()) if (Loc.get(id)) done++;
+            if (Loc.error()) { diagnostic(Loc.error(), true); return; }
+            const pending = Loc.pendingCount();
+            if (!pending && done >= byId.size && itemDoneMs === null) {
+                itemDoneMs = Date.now() - t0;
+                console.log(`[${ID}] ${byId.size} tote tamamlandı: ${fmtDur(itemDoneMs)}`);
+            }
+            const el = itemDoneMs !== null ? itemDoneMs : Date.now() - t0;
+            diagnostic(`${done}/${byId.size} tote lokasyonu arandı${pending ? ' · aranıyor…' : ' ✔'} · ⏱ ${fmtDur(el)}`);
+        };
+        let progTimer = null;
+        const progressSoon = () => {
+            if (progTimer) return;
+            progTimer = setTimeout(() => { progTimer = null; progress(); }, UI_THROTTLE_MS);
+        };
+
+        Loc.sub((type, id) => {
+            if (type === 'update' && byId.has(id)) paint(id);
+            progressSoon();
+        });
+
+        // sıralama
+        let dir = 1;
+        th.addEventListener('click', e => {
+            e.preventDefault(); e.stopPropagation();
+            dir = -dir;
+            const tbody = table.tBodies[0];
+            const trs = Array.from(tbody.rows);
+            trs.sort((a, b) => {
+                const av = (a.cells[lastIdx] && (a.cells[lastIdx].dataset.sort || '')) || '';
+                const bv = (b.cells[lastIdx] && (b.cells[lastIdx].dataset.sort || '')) || '';
+                return av.localeCompare(bv, undefined, { numeric: true, sensitivity: 'base' }) * dir;
+            });
+            const frag = document.createDocumentFragment();
+            trs.forEach(r => frag.appendChild(r));
+            tbody.appendChild(frag);
+        });
+
+        byId.forEach((_, id) => paint(id));
+        if (AUTO_START_ITEMLIST) Loc.request([...byId.keys()], true);
+        else diagnostic(`${byId.size} tote bulundu (otomatik arama kapalı)`);
+        progress();
+        const tick = setInterval(() => { progress(); if (itemDoneMs !== null) clearInterval(tick); }, 500);
+    }
 
     // ==============================================================
     // PANEL (Rodeo'nun tüm sayfalarında sağ kenar sekmesi "Pack Tracking")
@@ -2801,7 +2929,10 @@
         // FC yolu olmayan sayfalarda (ör. Rodeo ana sayfası) hiçbir şey yapma
         if (!parseRodeoUrl()) { console.log(`[${ID}] FC / region bulunamadı, script bu sayfada çalışmıyor`); return; }
         if (isExsdPage()) rememberExsd();   // ExSD dışı sayfalarda pool linkleri için en son ExSD adresi hatırlanır
-        initPanel();
+        if (/\/ItemList/i.test(location.pathname)) {
+            runItemList().catch(e => { console.error(`[${ID}]`, e); diagnostic(`Hata: ${e.message}`, true); });
+        }
+        initPanel();   // sekme TÜM Rodeo sayfalarında (ItemList dahil) görünür
     }
 
     start();
