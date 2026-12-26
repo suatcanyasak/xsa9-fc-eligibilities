@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Rodeo Planned ve Charge Saatlik İhtiyaç
 // @namespace    http://tampermonkey.net/
-// @version      6.12
-// @description  Total ve tüm PP tablolarının (PPSingles, PPMultiSmallMPPB, PPMultiNonSort, PPHOV, PPHOVLarge, PPGiftWrap, PPGiftWrapSingles…) her birine: (B) Planned Subtotal (FRACS=ALL) ve (C) Expected New Charge. Picking ile ReadyToPick arasına CPT başlık satırları, ilk iki sütun tablo boyunca sabit. v6.11: Planned bölümü olmayan tablolara (ör. PPGiftWrap) (B) Planned Subtotal satırı eklenir. v6.12: (F)/(G) saatlik ihtiyaç, mola ve net süre satırları ile Lagrange okuması kaldırıldı.
+// @version      7.1
+// @description  v7.1: Yalnızca Total, PPSingles ve PPMultiSmallMPPB doldurulur. PPSingles: planned = SINGLES özet tablosu, predicted = PPSingles PredictedCharge. PPMultiSmallMPPB: planned = MULTIS özet tablosu (MultiSmall + NonSort toplamı), predicted = PPMultiSmallMPPB + PPMultiNonSort PredictedCharge toplamı. Özet tablo bulunamazsa tablonun kendi verisi kullanılır. Diğer PP tablolarına dokunulmaz. (Eski açıklama:) Total ve tüm PP tablolarının (PPSingles, PPMultiSmallMPPB, PPMultiNonSort, PPHOV, PPHOVLarge, PPGiftWrap, PPGiftWrapSingles…) her birine: (B) Planned Subtotal (FRACS=ALL) ve (C) Expected New Charge. Picking ile ReadyToPick arasına CPT başlık satırları, ilk iki sütun tablo boyunca sabit. v6.11: Planned bölümü olmayan tablolara (ör. PPGiftWrap) (B) Planned Subtotal satırı eklenir. v6.12: (F)/(G) saatlik ihtiyaç, mola ve net süre satırları ile Lagrange okuması kaldırıldı.
 // @match        *://*.amazonoperations.app/*/ExSD*
 // @grant        none
 // ==/UserScript==
@@ -18,8 +18,29 @@
     const fracs = new URLSearchParams(location.search).get('fracs');
     if (fracs !== 'NON_FRACS') return;
 
-    const CACHE_KEY = 'rodeo_bc_cache_v6';   // v6: tablo başına veri ({tables:{...}})
+    const CACHE_KEY = 'rodeo_bc_cache_v7';   // v7: kaynak tablolar değişti, sütun anahtarları normalize
     const num = s => parseFloat(String(s || '').replace(/,/g, '')) || 0;
+
+    // v7: Yalnızca bu tablolara satır eklenir; diğer PP tablolarına (PPMultiNonSort, PPHOV, PPGiftWrap…) dokunulmaz
+    const TARGETS = ['Total', 'PPSingles', 'PPMultiSmallMPPB'];
+    // v7: Tablo başına kaynak. planned: hangi özet tablonun PlannedShipment satırı (yoksa Planned Subtotal);
+    // predicted: hangi PP tablolarının PredictedCharge satırları (birden çoksa sütun sütun toplanır).
+    // Burada olmayan hedef (Total) eskisi gibi kendi tablosundan okunur.
+    const SOURCES = {
+        PPSingles:        { planned: 'SINGLES', predicted: ['PPSingles'] },
+        PPMultiSmallMPPB: { planned: 'MULTIS',  predicted: ['PPMultiSmallMPPB', 'PPMultiNonSort'] }
+    };
+    const SUM_RE = /^(SINGLES|MULTIS)$/i;
+
+    // v7: Sütun anahtarı. Başlığa karışan tablo adı vb. atılır; yalnızca "ara 24 20:45" ya da "range total" kalır.
+    function colKey(h) {
+        const s = norm(h).toLowerCase();
+        let m = /([^\d\s:]+)\s*(\d{1,2})\s+(\d{1,2}):(\d{2})$/.exec(s);
+        if (m) return m[1].replace('.', '') + ' ' + (+m[2]) + ' ' + (+m[3]) + ':' + m[4];
+        m = /(?:(earlier|range|later)\s+)?total$/.exec(s);
+        if (m) return m[1] ? m[1] + ' total' : 'total';
+        return s;
+    }
 
     // v6.12: eski sürümlerden kalan mola / Lagrange kayıtlarını temizle
     try { localStorage.removeItem('rodeo_bc_brk'); localStorage.removeItem('rodeo_bc_lag'); } catch (e) {}
@@ -138,12 +159,27 @@
             const parent = node.parentElement;
             if (!parent) break;
             const sibs = [...parent.children];
+            let first = true;
             for (let i = sibs.indexOf(node) - 1; i >= 0; i--) {
                 const v = norm(txt(sibs[i]));
+                if (!v) continue;
                 if (/^PP[A-Za-z0-9]+$/.test(v)) return v;
                 if (/^total$/i.test(v)) return 'Total';
+                if (first && SUM_RE.test(v)) return v.toUpperCase();   // v7: SINGLES/MULTIS yalnızca hemen öndeki başlıksa
+                first = false;
             }
             node = parent;
+        }
+        return '';
+    }
+
+    // v7: SINGLES / MULTIS başlığı tablonun kendi içinde (caption ya da ilk satırın ilk hücresi) olabilir
+    function innerTitle(table) {
+        const r0 = table.rows[0];
+        for (const el of [table.caption, r0 && r0.cells[0]]) {
+            if (!el) continue;
+            const v = norm(txt(el));
+            if (SUM_RE.test(v)) return v.toUpperCase();
         }
         return '';
     }
@@ -207,7 +243,7 @@
                 out.clones.push({ table: c.table, orig: cand[k].table });
                 return;
             }
-            let key = titleOf(c.table) || 'Total';
+            let key = innerTitle(c.table) || titleOf(c.table) || 'Total';
             if (used[key]) key = key + '#' + out.length;
             used[key] = 1;
             out.push({ table: c.table, row: c.row, key, idx: out.length });
@@ -310,31 +346,78 @@
     }
 
     /* ---------- FRACS=ALL verisini oku (her tablo için ayrı) ---------- */
+    // v7: anahtarlar colKey ile normalize ("ara 24 20:45", "total", "range total" …)
     function rowMap(row, headers) {
         const o = {};
-        for (let i = 0; i < row.cells.length; i++) o[headers[i] || `idx_${i}`] = txt(row.cells[i]).trim().replace(/\s+/g, ' ');
+        for (let i = 1; i < row.cells.length; i++) o[colKey(headers[i] || `idx_${i}`)] = norm(txt(row.cells[i]));
         return o;
     }
 
+    // v7: Her hedef tablo için planned ve predicted, SOURCES'taki kaynak tablolardan okunur.
+    // Kaynak özet tablo (SINGLES/MULTIS) fracs=ALL sayfasında yoksa canlı sayfada aranır.
     function extractFracs(doc) {
         const tables = {};
         let ok = false;
-        listTables(doc).forEach(({ table, row: subRow, key }) => {
-            const planned = findRow('PlannedShipment', table);
-            const predicted = findRow('PredictedCharge', table);
-            const src = planned || subRow;   // PlannedShipment yoksa ALL sayfasındaki Planned Subtotal
-            const headers = getHeaders(table);
-            if (!src) {   // v6.11: Planned bölümü hiç yok (ör. PPGiftWrap): B = 0
-                tables[key] = { planned: {}, predicted: predicted ? rowMap(predicted, headers) : {}, hasPlanned: false, hasPred: !!predicted, noPlanned: true };
-                return;
+        const idx = {};
+        const all = listTables(doc);
+        all.forEach(t => { idx[t.key] = t; });
+        let liveAll = null, liveIdx = null;
+        // SINGLES/MULTIS başlığı tablo adı olarak algılanmadıysa: sayfada tam "SINGLES"/"MULTIS" yazan
+        // öğeyi bul, ondan sonra gelen ilk (PP/Total olmayan, PlannedShipment satırı olan) tabloyu al
+        const byLabel = (d, list, name) => {
+            const N = name.toUpperCase();
+            const labels = [...d.querySelectorAll('body *')].filter(el =>
+                norm(el.textContent).toUpperCase() === N && ![...el.children].some(c => norm(c.textContent).toUpperCase() === N));
+            for (const lb of labels) {
+                const t = list.find(x => (x.table.contains(lb) || (lb.compareDocumentPosition(x.table) & 4)) &&
+                    !/^PP/i.test(x.key) && !TARGETS.includes(x.key) && findRow('PlannedShipment', x.table));
+                if (t) return t;
             }
-            if (src.cells.length <= 3) return;
-            if (planned && predicted) ok = true;
-            tables[key] = {
-                planned: rowMap(src, headers),
-                predicted: predicted ? rowMap(predicted, headers) : {},
-                hasPlanned: !!planned, hasPred: !!predicted
-            };
+            return null;
+        };
+        const lookIn = (list, map, d, k) => map[k] || (SUM_RE.test(k) ? byLabel(d, list, k) : null);
+        const find = k => {
+            const t = lookIn(all, idx, doc, k);
+            if (t || doc === document) return t;
+            if (!liveIdx) {
+                liveIdx = {};
+                try { liveAll = listTables(document); liveAll.forEach(x => { liveIdx[x.key] = x; }); } catch (e) { liveAll = []; }
+            }
+            return lookIn(liveAll, liveIdx, document, k);
+        };
+        if (doc !== document) console.info('[Rodeo B/C] fracs=ALL sayfasında bulunan tablolar:', all.map(t => t.key).join(', '));
+
+        const plannedOf = t => {
+            if (!t) return null;
+            const ship = findRow('PlannedShipment', t.table);
+            const r = ship || t.row;   // PlannedShipment yoksa Planned Subtotal
+            return r ? { map: rowMap(r, getHeaders(t.table)), ship: !!ship } : null;
+        };
+        const predictedOf = t => {
+            const r = t && findRow('PredictedCharge', t.table);
+            return r ? rowMap(r, getHeaders(t.table)) : null;
+        };
+
+        TARGETS.forEach(key => {
+            let src = SOURCES[key];
+            let pl = plannedOf(find(src ? src.planned : key));
+            let fellBack = false;
+            if (!pl && src) {   // özet tablo yoksa satırlar kaybolmasın: tablonun kendi verisi
+                console.warn('[Rodeo B/C] ' + src.planned + ' tablosu bulunamadı, ' + key + ' kendi verisiyle dolduruldu');
+                src = null; fellBack = true;
+                pl = plannedOf(find(key));
+            }
+            if (!pl) return;
+            const pred = {};
+            let hasPred = false;
+            (src ? src.predicted : [key]).forEach(pk => {
+                const m = predictedOf(find(pk));
+                if (!m) return;
+                hasPred = true;
+                Object.keys(m).forEach(c => { pred[c] = (pred[c] || 0) + num(m[c]); });   // sütun sütun topla
+            });
+            if (hasPred) ok = true;
+            tables[key] = { planned: pl.map, predicted: pred, hasPlanned: pl.ship, hasPred, strict: !!src, fellBack };
         });
         return ok ? { tables, t: Date.now() } : null;
     }
@@ -372,14 +455,13 @@
     // v6.10: Fetch ile okunan veri canlı sayfadaki tablolarla eşleşiyor mu? (tablo adı + sütun başlıkları)
     function fetchedMatchesLive(d) {
         try {
-            const live = listTables(document);
+            const live = listTables(document).filter(t => TARGETS.includes(t.key));
             if (!live.length) return false;
             for (const t of live) {
                 const td = d.tables[t.key];
-                if (!td) return false;
-                if (td.noPlanned) continue;   // Planned bölümü olmayan tablo: karşılaştırılacak başlık yok
-                const keys = new Set(Object.keys(td.planned || {}));
-                const hs = getHeaders(t.table).filter(h => h && /\d{1,2}:\d{2}/.test(h));   // CPT sütunları
+                if (!td) continue;   // kaynak tablo yok: fetch sorunu değil
+                const keys = new Set([...Object.keys(td.planned || {}), ...Object.keys(td.predicted || {})]);
+                const hs = getHeaders(t.table).filter(h => h && /\d{1,2}:\d{2}/.test(h)).map(colKey);   // CPT sütunları
                 if (!hs.length) continue;
                 const hit = hs.filter(h => keys.has(h)).length;
                 if (hit / hs.length < 0.8) {
@@ -424,7 +506,10 @@
     function checkPred(d) {
         const miss = Object.keys(d.tables).filter(k => !d.tables[k].hasPred);
         const noPl = Object.keys(d.tables).filter(k => !d.tables[k].hasPlanned);
+        const lost = TARGETS.filter(k => !d.tables[k] || d.tables[k].fellBack);
         const parts = [];
+        if (lost.length) parts.push('Kaynak tablo bulunamadı: ' +
+            lost.map(k => k + (SOURCES[k] ? ' (← ' + SOURCES[k].planned + ')' : '')).join(', '));
         if (miss.length) parts.push('PredictedCharge satırı yok (C = B): ' + miss.join(', '));
         if (noPl.length) parts.push('PlannedShipment satırı yok (Planned Subtotal kullanıldı): ' + noPl.join(', '));
         predNote = parts.join(' · ');
@@ -548,7 +633,7 @@
         injStarted = true;
 
         const processTable = (d, { table, row: rowB, key, idx }) => {
-            const td = (d.tables && d.tables[key]) || (!rowB ? { planned: {}, predicted: {}, noPlanned: true } : null);
+            const td = d.tables && d.tables[key];
             if (!td) return null;
             if (!rowB) rowB = ensureSynthB(table, idx);   // v6.11: Planned bölümü olmayan tablo
             if (!rowB) return null;
@@ -579,7 +664,9 @@
             if (rowB.cells[0].innerText.trim() !== '(B) Planned Subtotal') rowB.cells[0].innerText = '(B) Planned Subtotal';
             for (let i = 1; i < n; i++) {
                 const hk = headers[i] || `idx_${i}`;
-                const v = td.planned[hk];
+                let v = td.planned[colKey(hk)];
+                // v7: özet tablodan gelen veride o CPT yoksa planned = 0 (Total sütunu hariç)
+                if (v === undefined && td.strict && !/^total$/i.test(hk.trim())) v = '0';
                 if (v !== undefined && rowB.cells[i].innerText.trim() !== v) rowB.cells[i].innerText = v;
             }
 
@@ -589,7 +676,8 @@
             for (let i = 1; i < n; i++) {
                 const hk = headers[i] || `idx_${i}`;
                 if (/^total$/i.test(hk)) { totalIdx = i; continue; }
-                const expected = Math.max(num(td.planned[hk]), num(td.predicted[hk]));
+                const ck = colKey(hk);
+                const expected = Math.max(num(td.planned[ck]), num(td.predicted[ck]));
                 grand += expected;
                 setCell(rowC, i, fmtNum(expected));
             }
@@ -604,10 +692,14 @@
             const d = injData;
             if (!d || !d.tables) return;
             const list = listTables(document);
-            markClones(list);
-            if (!list.length) return;
+            // v7: yalnızca hedef tabloların site klonu gizlenir (diğer tabloların sabit sütunu sitede kalır)
+            const forClones = list.slice();
+            forClones.clones = (list.clones || []).filter(c => list.some(t => t.table === c.orig && TARGETS.includes(t.key)));
+            markClones(forClones);
+            const tg = list.filter(t => TARGETS.includes(t.key));
+            if (!tg.length) return;
             ensureStyle();
-            list.forEach(t => {
+            tg.forEach(t => {
                 try { processTable(d, t); }
                 catch (e) { console.error('[Rodeo B/C]', t.key, e); }
             });
