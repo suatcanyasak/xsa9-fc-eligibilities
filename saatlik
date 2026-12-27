@@ -1,0 +1,1124 @@
+// ==UserScript==
+// @name         Rodeo ExSD - Vardiya Tabloları
+// @namespace    rodeo-xsa9-tablolar
+// @version      5.9
+// @description  Options butonunun yanına "Tablolar" butonu ekler; panelde tarih ve vardiya seçilince tablolar oluşur ve "Verileri Çek" ile Ledger'dan Pack/Fracs, ATLAS'tan Pick/Sort, Picking Console'dan Cubiscan/Transfer verisi çekilir. Veriler IndexedDB'de saklanır, "Sıfırla" ile temizlenir
+// @match        https://rodeo.eu.aftx.amazonoperations.app/XSA9/ExSD*
+// @grant        GM_xmlhttpRequest
+// @connect      ledger-eu.aftx.amazonoperations.app
+// @connect      atlas.na.aftx.amazonoperations.app
+// @connect      picking-console.eu.aftx.amazonoperations.app
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  if (document.getElementById('vt-btn')) return;
+
+  // ---------- Ayarlar ----------
+  const LEDGER_BASE = 'https://ledger-eu.aftx.amazonoperations.app';
+  const LEDGER_ENDPOINT = '/api/trpc/metrics.getHistoricalDateRange';
+
+  // Pack: "Shipments So Far" ve gün sonu için "Yest. EOD Shipments"
+  const LEDGER_METRIC = 'DailyShipmentsSoFar';
+  const LEDGER_EOD_METRIC = 'YesterdaysEndOfDayShipments';
+
+  // Fracs dahil metrikler: "Shipments So Far incl. FRACS" ve "Yest. EOD Shipments incl. FRACS"
+  // Fracs sütunu = (fracs dahil) - (fracs hariç). Adlar tahmindir; hata alırsan DevTools > Network'teki
+  // isteğin input kısmındaki metricNames değerini (veya Ledger adres çubuğundaki metrics= kısmını) buraya yaz.
+  const LEDGER_FRACS_METRIC = 'DailyShipmentsSoFarWithFracs';
+  // Fracs dahil "Yest. EOD" metriğinin adı kesin değil; sırayla denenir, çalışan ad hatırlanır.
+  // Çalışan adı Ham Ledger verisi bölümündeki "--- ad ---" başlığından görebilirsin.
+  const LEDGER_FRACS_EOD_ADAYLARI = [
+    'YestEODShipmentsSoFarWithFracs',   // Ledger adres çubuğundan doğrulanan ad
+    'YestEODShipmentsInclFracs',
+    'YestEODShipmentsIncludingFracs',
+    'YestEODShipmentsWithFRACS',
+    'YestEODShipmentsInclFRACS',
+    'YestEODShipmentsIncludingFRACS',
+    'YestEODShipmentsWithFracs',
+    'YesterdaysEndOfDayShipmentsWithFracs',
+    'YesterdaysEndOfDayShipmentsInclFracs',
+    'YesterdaysEndOfDayShipmentsIncludingFracs'
+  ];
+
+  // Pick: ATLAS > Raporlama > Toplam Raporlar > "Total Pick" satırındaki Opportunities değeri (saat saat sorgulanır).
+  // İstek, ATLAS'ın kendi "persisted query" GraphQL çağrısıdır; hash Network > graphql > Payload'daki sha256Hash değeridir.
+  // ATLAS bu sorguyu değiştirirse "PersistedQueryNotFound" hatası görürsün; yeni hash'i buraya yaz.
+  const ATLAS_BASE = 'https://atlas.na.aftx.amazonoperations.app';
+  const ATLAS_HASH = '743a06934850c780d0251262189e145dabc81be58857f25271e2b26a4fd4f4ed';
+  const ATLAS_WAREHOUSE = 'XSA9';
+  const SORT_KOLON_INDEX = 2;                        // Sort sütunu
+  const PICK_KOLON_INDEX = 1;                        // Pick sütunu
+  const SOL_KOLON_INDEX = 3;                         // Pack sütunu (0 Saat, 1 Pick, 2 Sort, 3 Pack, 4 Hedef Pack, 5 Fracs, 6 Hedef Fracs, 7 Çalışma Saati, 8 Açıklama)
+  // Hedef Pack: Ledger'daki "Today's IPT Ship Plan" (günlük plan, her saat için aynı değer) / HEDEF_PACK_SAAT = saatlik hedef.
+  // Çalışma Saati hücresine sayı yazılırsa (ör. 0,5) o saatin hedefi bununla çarpılır.
+  const LEDGER_PLAN_METRIC = 'IPTShipPlan';
+  const HEDEF_PACK_SAAT = 21;                        // 24 saat - 3 saat günlük toplam mola
+  const HEDEF_KOLON_INDEX = 4;                       // Hedef Pack sütunu
+  const CALISMA_KOLON_INDEX = 7;                     // Çalışma Saati sütunu
+  // Hedef Fracs: sağ tablodaki "Promise Fracs Sayısı" (o günün fracs hedefi) / HEDEF_PACK_SAAT * Çalışma Saati,
+  // HEDEF_FRACS_YUVARLAMA'nın katına yukarı yuvarlanır (1 = tam sayıya; Hedef Pack gibi 100'e yuvarlamak için 100 yaz).
+  const HEDEF_FRACS_KOLON_INDEX = 6;
+  const HEDEF_FRACS_YUVARLAMA = 1;
+  const FRACS_KOLON_INDEX = 5;                       // Fracs sütunu
+  const SAG_FRACS_SATIR = 'Paketlenen Fracs Sayısı'; // sağ tabloda fracs toplamının yazılacağı satır
+  const SAG_SATIR = 'Paketlenen Ürün Sayısı';        // sağ tabloda verinin yazılacağı satır
+  const SAG_PROMISE_SATIR = 'Promise Customer Shipment Sayısı';  // günlük plan buraya yazılır (gün geçişinde 2 satır)
+  const SAG_PROMISE_FRACS_SATIR = 'Promise Fracs Sayısı';        // şimdilik boş, gün geçişinde 2 satır
+  const SAG_BACKLOG_SATIR = 'Backlog';
+  // Backlog: Ledger Metrics Trends > "Current Workable w/ Total Gambler Holds Units"; seçilen aralığın son değeri yazılır.
+  // Adres çubuğundaki metrics= değeri budur. Hata alırsan Network'teki metricNames değerini buraya yaz.
+  const LEDGER_BACKLOG_METRIC = 'CurrentWorkableWithHolds';
+
+  // Picking Console > Reports > Current Scorecard: vardiya aralığındaki "Picks" (quantityPicked) toplamı.
+  // Toplanan Cubiscan = CubiscanPicking; TRANSFER = adı "Trans" ile başlayan tüm pick process'lerin toplamı.
+  // Pick process listesi Picking Console'dan alınır; alınamazsa aşağıdaki yedek liste kullanılır.
+  const PC_BASE = 'https://picking-console.eu.aftx.amazonoperations.app';
+  const PC_FC = 'XSA9';
+  const PC_CUBISCAN_SURECLERI = ['CubiscanPicking'];
+  const PC_TRANSFER_ON_EK = 'Trans';
+  const PC_TRANSFER_YEDEK = [
+    'TransIST2Picking', 'TransIST2ReactivePicking',
+    'TransXTR1Picking', 'TransXTR1ReactivePicking',
+    'TransXTRDPicking', 'TransXTRDReactivePicking'
+  ];
+  const SAG_CUBISCAN_SATIR = 'Toplanan Cubiscan';
+  const SAG_TRANSFER_SATIR = 'TRANSFER';
+
+  // ---------- IndexedDB (kalıcı kayıt) ----------
+  const DB_AD = 'vt-vardiya-db', DB_STORE = 'durum', DB_ANAHTAR = 'son';
+  const TABLO_SURUM = 3;   // tablo yapısı değişince artırılır; eski yapıdaki kayıt geri yüklenmez
+
+  function dbAc() {
+    return new Promise((resolve, reject) => {
+      const r = indexedDB.open(DB_AD, 1);
+      r.onupgradeneeded = () => r.result.createObjectStore(DB_STORE);
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+    });
+  }
+  async function dbIslem(mod, fn) {
+    const db = await dbAc();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(DB_STORE, mod);
+      const istek = fn(tx.objectStore(DB_STORE));
+      tx.oncomplete = () => { db.close(); resolve(istek && istek.result); };
+      tx.onerror = tx.onabort = () => { db.close(); reject(tx.error); };
+    });
+  }
+  const dbOku = () => dbIslem('readonly',  s => s.get(DB_ANAHTAR));
+  const dbYaz = v => dbIslem('readwrite', s => s.put(v, DB_ANAHTAR));
+  const dbSil = () => dbIslem('readwrite', s => s.delete(DB_ANAHTAR));
+
+  // ---------- Vardiyalar ----------
+  const VARDIYALAR = [
+    { id: '07-15', ad: '07:00 - 15:00', bas: 7,  bit: 15 },
+    { id: '15-23', ad: '15:00 - 23:00', bas: 15, bit: 23 },
+    { id: '23-07', ad: '23:00 - 07:00', bas: 23, bit: 7  },
+    { id: '07-19', ad: '07:00 - 19:00', bas: 7,  bit: 19 },
+    { id: '19-07', ad: '19:00 - 07:00', bas: 19, bit: 7  }
+  ];
+
+  // ---------- Stil ----------
+  const css = `
+    #vt-btn { position: absolute; margin-left: 6px; cursor: pointer; font-weight: bold; box-sizing: border-box;
+      border: 1px solid #5f8a4b; border-radius: 6px; color: #12330a;
+      background: linear-gradient(#e6f5da, #a8d18d); }
+    #vt-btn:hover { background: linear-gradient(#f0fae8, #b9de9f); }
+    #vt-btn:active { background: linear-gradient(#a8d18d, #e6f5da); }
+    #vt-btn.vt-float { position: fixed; top: 6px; left: 90px; z-index: 99998; }
+
+    #vt-overlay { display:none; position:fixed; inset:0; background:rgba(0,0,0,.45); z-index:99999; }
+    #vt-overlay.open { display:block; }
+    #vt-panel { position:absolute; top:3%; left:50%; transform:translateX(-50%);
+      width:96vw; max-width:1700px; max-height:94vh; overflow:auto; background:#fff; border:1px solid #666;
+      border-radius:6px; box-shadow:0 8px 30px rgba(0,0,0,.4);
+      font-family: Calibri, Arial, sans-serif; font-size:16px; color:#000; }
+    #vt-head { position:sticky; top:0; z-index:3; display:flex; justify-content:space-between; align-items:center;
+      padding:8px 12px; background:#232f3e; color:#fff; }
+    #vt-head strong { font-size:14px; }
+    #vt-close { cursor:pointer; background:#fff; border:none; font-size:16px; line-height:1; padding:2px 8px; border-radius:3px; }
+
+    #vt-controls { position:sticky; top:36px; z-index:2; display:flex; flex-wrap:wrap; gap:16px; align-items:center;
+      padding:8px 12px; background:#f3f3f3; border-bottom:1px solid #ccc; }
+    #vt-controls label { display:flex; align-items:center; gap:6px; font-weight:bold; }
+    #vt-controls input, #vt-controls select { font-size:15px; padding:3px 6px; }
+    #vt-fetch { cursor:pointer; font-weight:bold; padding:3px 12px; border:1px solid #c07a00; border-radius:4px;
+      background:linear-gradient(#ffc766,#f5a623); }
+    #vt-reset { cursor:pointer; font-weight:bold; padding:3px 12px; border:1px solid #a33; border-radius:4px;
+      color:#fff; background:linear-gradient(#e46a6a,#c0392b); }
+    #vt-reset:hover { background:linear-gradient(#ee7d7d,#d04a3a); }
+    #vt-durum { font-style:italic; color:#333; }
+    #vt-durum.hata { color:#b00020; font-weight:bold; }
+    #vt-durum.ok { color:#1b6e1b; }
+
+    #vt-wrap { display:flex; gap:30px; align-items:flex-start; padding:12px; }
+    #vt-plan { padding:8px 12px 0; font-weight:bold; }
+    #vt-plan:empty { display:none; }
+    #vt-plan span { display:inline-block; margin-right:14px; padding:2px 8px; background:#eef5ff; border:1px solid #b7cdee; border-radius:4px; }
+    #vt-plan span.top { background:#fff3cd; border-color:#e0c36a; }
+    #vt-ham-wrap { padding:0 12px 12px; }
+    #vt-ham-wrap pre { max-height:200px; overflow:auto; background:#f7f7f7; border:1px solid #ddd; padding:6px; white-space:pre-wrap; word-break:break-all; }
+
+    #vt-panel table { border-collapse: collapse; background:#fff; }
+    #vt-panel td, #vt-panel th { border: 1px solid #000; padding: 4px 10px; height: 28px; }
+    #vt-panel th { font-weight: bold; text-align: center; background:#fff; }
+    #vt-panel td.num { text-align: center; font-weight: bold; min-width: 90px; }
+    #vt-panel td.hf  { text-align: center; font-style: italic; min-width: 90px; }
+    #vt-panel td.cs  { text-align: center; min-width: 100px; }
+    #vt-panel td.not { min-width: 220px; text-align: center; }
+    #vt-panel td.saat { min-width: 110px; }
+    #vt-panel tr.toplam td { font-weight: bold; text-align: center; }
+    #vt-panel tr.toplam td:first-child { text-align:left; }
+    #vt-panel td.tarih { border: none; font-weight: bold; font-style: italic; height: 22px; }
+    #vt-sag td.lbl { font-weight: bold; min-width: 320px; }
+    #vt-sag td.val { text-align: center; min-width: 170px; }
+    #vt-sag th.tarih { background:#ffff00; font-style: italic; }
+    #vt-sag td.nb { border:none; }
+    /* Formülle / otomatik gelen hücreler */
+    #vt-panel td.oto { background:#e8f3fc; }
+    #vt-panel [contenteditable]:focus { outline: 2px solid #4a90e2; background:#fffbe6; }
+  `;
+  const style = document.createElement('style');
+  style.textContent = css;
+  document.head.appendChild(style);
+
+  const ce = '<td contenteditable="true"';
+
+  // ---------- Yardımcılar ----------
+  const p2 = n => String(n).padStart(2, '0');
+  const saatYaz = n => p2(n % 24) + ':00';
+  const sayiYaz = n => Number(n).toLocaleString('tr-TR');
+
+  function yerelISO(d) {
+    return d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate());
+  }
+  function isoTarih(s) {
+    const [y, m, g] = s.split('-').map(Number);
+    return new Date(y, m - 1, g);
+  }
+  function trTarih(s) {
+    if (!s) return '';
+    const [y, m, g] = s.split('-');
+    return g + '.' + m + '.' + y;
+  }
+  function gunEkle(s, n) {
+    const d = isoTarih(s);
+    d.setDate(d.getDate() + n);
+    return yerelISO(d);
+  }
+  const vardiyaBul = id => VARDIYALAR.find(v => v.id === id) || VARDIYALAR[0];
+  const geceVardiyasi = v => v.bit <= v.bas;
+
+  // ---------- Sol tablo (vardiyaya göre) ----------
+  function solTabloYap(v, basTarih, bitTarih) {
+    const adet = ((v.bit - v.bas) + 24) % 24;
+    let satirlar = '';
+    for (let i = 0; i < adet; i++) {
+      const a = v.bas + i;
+      const gun = basTarih ? (a >= 24 ? gunEkle(basTarih, 1) : basTarih) : '';   // satırın ait olduğu gün
+      satirlar += `<tr data-gun="${gun}">
+        <td class="saat">${saatYaz(a)} - ${saatYaz(a + 1)}</td>
+        ${ce} class="num oto"></td>
+        ${ce} class="num oto"></td>
+        ${ce} class="num oto"></td>
+        ${ce} class="hf oto"></td>
+        ${ce} class="num oto"></td>
+        ${ce} class="hf oto"></td>
+        ${ce} class="cs">1,00</td>
+        ${ce} class="not"></td>
+      </tr>`;
+    }
+    let tarihYazi = trTarih(basTarih);
+    if (bitTarih && bitTarih !== basTarih) tarihYazi += ' - ' + trTarih(bitTarih);
+
+    return `
+      <table id="vt-sol">
+        <tr><td class="tarih" colspan="9" contenteditable="true">${tarihYazi}</td></tr>
+        <tr>
+          <th>Saat</th><th>Pick</th><th>Sort</th><th>Pack</th>
+          <th>Hedef Pack</th><th>Fracs</th><th>Hedef Fracs</th>
+          <th>Çalışma Saati</th><th>AÇIKLAMA</th>
+        </tr>
+        ${satirlar}
+        <tr class="toplam">
+          <td>Toplam</td>
+          ${ce} class="oto"></td>${ce} class="oto"></td>${ce} class="oto"></td>${ce} class="oto"></td>${ce} class="oto"></td>${ce} class="oto"></td>
+          <td></td><td></td>
+        </tr>
+      </table>`;
+  }
+
+  // ---------- Sağ tablo: miktar ----------
+  const etiketler = [
+    'Vardiyaki Kişi Sayısı',
+    'Devamlı Kişi Sayısı',
+    'Alınan Destek Sayısı',
+    'Promise Customer Shipment Sayısı',
+    'Paketlenen Ürün Sayısı',
+    'Backlog',
+    'Late Slam',
+    'Promise Fracs Sayısı',
+    'Paketlenen Fracs Sayısı',
+    'Hedeflenen Cubiscan Toplaması',
+    'Toplanan Cubiscan',
+    'TRANSFER'
+  ];
+
+  // Gün geçişi olan vardiyalarda bu etiketler her gün için ayrı satır olur
+  const GUNLU_ETIKETLER = [SAG_PROMISE_SATIR, SAG_PROMISE_FRACS_SATIR];
+  // Değeri formülle / otomatik gelen sağ tablo satırları (açık renkle gösterilir)
+  const OTO_ETIKETLER = [SAG_PROMISE_SATIR, SAG_SATIR, SAG_BACKLOG_SATIR, SAG_FRACS_SATIR, SAG_CUBISCAN_SATIR, SAG_TRANSFER_SATIR];
+
+  function sagTabloYap(basTarih, bitTarih) {
+    const gunler = (bitTarih && bitTarih !== basTarih) ? [basTarih, bitTarih] : [basTarih];
+    const satirlar = etiketler.map(e => {
+      const valSinif = OTO_ETIKETLER.includes(e) ? 'val oto' : 'val';
+      if (GUNLU_ETIKETLER.includes(e) && gunler.length > 1) {
+        return gunler.map(g =>
+          `<tr><td class="lbl" data-etiket="${e}" data-gun="${g}">${e} (${trTarih(g).slice(0, 5)})</td>${ce} class="${valSinif}"></td></tr>`
+        ).join('');
+      }
+      return `<tr><td class="lbl" data-etiket="${e}" data-gun="${basTarih}">${e}</td>${ce} class="${valSinif}"></td></tr>`;
+    }).join('');
+
+    return `
+      <table id="vt-sag">
+        <tr><td class="nb"></td><th class="tarih" contenteditable="true">${trTarih(basTarih)}</th></tr>
+        <tr><td class="nb"></td><th>Miktar</th></tr>
+        ${satirlar}
+      </table>`;
+  }
+
+  // ---------- Panel (açılır pencere) ----------
+  const bugun = yerelISO(new Date());
+
+  const overlay = document.createElement('div');
+  overlay.id = 'vt-overlay';
+  overlay.innerHTML = `
+    <div id="vt-panel">
+      <div id="vt-head">
+        <strong>Vardiya Tabloları</strong>
+        <button id="vt-close" type="button" title="Kapat">✕</button>
+      </div>
+      <div id="vt-controls">
+        <label>Vardiya
+          <select id="vt-vardiya">
+            ${VARDIYALAR.map(v => `<option value="${v.id}">${v.ad}</option>`).join('')}
+          </select>
+        </label>
+        <label>Başlangıç tarihi <input type="date" id="vt-bas" value="${bugun}"></label>
+        <label>Bitiş tarihi <input type="date" id="vt-bit" value="${bugun}"></label>
+        <button id="vt-fetch" type="button">Verileri Çek</button>
+        <button id="vt-reset" type="button" title="Tablolardaki tüm verileri ve kayıtlı bilgileri siler">Sıfırla</button>
+        <span id="vt-durum"></span>
+      </div>
+      <div id="vt-plan"></div>
+      <div id="vt-wrap">
+        <div id="vt-sol-wrap"></div>
+        <div id="vt-sag-wrap"></div>
+      </div>
+      <div id="vt-ham-wrap">
+        <details>
+          <summary>Ham Ledger verisi (sorun olursa burayı kontrol et)</summary>
+          <pre id="vt-ham"></pre>
+        </details>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+
+  const $ = id => overlay.querySelector(id);
+  const selV = $('#vt-vardiya'), inBas = $('#vt-bas'), inBit = $('#vt-bit');
+  const durum = $('#vt-durum'), hamEl = $('#vt-ham');
+  selV.value = '23-07';
+
+  function durumYaz(msg, tur) {
+    durum.textContent = msg;
+    durum.className = tur || '';
+  }
+
+  function bitisiOtomatikAyarla() {
+    const v = vardiyaBul(selV.value);
+    if (!inBas.value) return;
+    inBit.value = geceVardiyasi(v) ? gunEkle(inBas.value, 1) : inBas.value;
+  }
+
+  // ---------- Ledger veri çekme ----------
+  function aralikSaniye() {
+    const v = vardiyaBul(selV.value);
+    const [y, m, g] = inBas.value.split('-').map(Number);
+    const bas = new Date(y, m - 1, g, v.bas, 0, 0).getTime();
+    const [y2, m2, g2] = inBit.value.split('-').map(Number);
+    const bit = new Date(y2, m2 - 1, g2, v.bit, 0, 0).getTime();
+    return { bas: Math.floor(bas / 1000), bit: Math.floor(bit / 1000) };
+  }
+
+  function ledgerUrl(basSn, bitSn, metrik) {
+    const input = {
+      0: {
+        mode: 'utc',
+        countries: ['TR'],
+        fcs: ['XSA9'],
+        fcTypes: [],
+        fcNetworks: [],
+        aggregateDimensions: ['Fc'],
+        startTimestamp: basSn,
+        endTimestamp: bitSn,
+        period: 'OneHour',
+        metricNames: [metrik || LEDGER_METRIC],
+        traceId: 'MetricsTrendsPage' + Date.now()
+      }
+    };
+    return LEDGER_BASE + LEDGER_ENDPOINT + '?batch=1&input=' + encodeURIComponent(JSON.stringify(input));
+  }
+
+  function istek(url, secenek) {
+    secenek = secenek || {};
+    return new Promise((resolve, reject) => {
+      if (typeof GM_xmlhttpRequest === 'function') {
+        GM_xmlhttpRequest({
+          method: secenek.method || 'GET',
+          url,
+          data: secenek.body,
+          headers: Object.assign({ Accept: 'application/json' }, secenek.headers || {}),
+          timeout: 30000,
+          onload: r => (r.status >= 200 && r.status < 300)
+            ? resolve(r.responseText)
+            : reject(new Error('HTTP ' + r.status + (r.status === 401 || r.status === 403 ? ' (oturum/izin yok, ilgili siteye giriş yapıp tekrar dene)' : ''))),
+          onerror: () => reject(new Error('Ledger isteği başarısız (ağ/oturum)')),
+          ontimeout: () => reject(new Error('Ledger isteği zaman aşımına uğradı'))
+        });
+      } else {
+        fetch(url, { credentials: 'include', method: secenek.method || 'GET', body: secenek.body, headers: secenek.headers })
+          .then(r => r.ok ? r.text() : Promise.reject(new Error('HTTP ' + r.status)))
+          .then(resolve, reject);
+      }
+    });
+  }
+
+  // ---------- Yanıttan (saat, değer) serisi çıkarma ----------
+  function toMs(x) {
+    if (typeof x === 'number') {
+      if (x > 1e12) return x;
+      if (x > 1e9) return x * 1000;
+      return NaN;
+    }
+    if (typeof x === 'string') {
+      if (/^\d+$/.test(x)) return toMs(Number(x));
+      const n = Date.parse(x);
+      return isNaN(n) ? NaN : n;
+    }
+    return NaN;
+  }
+  const sayiMi = x => typeof x === 'number' && isFinite(x);
+  const nesneMi = x => x && typeof x === 'object' && !Array.isArray(x);
+
+  const ZAMAN_ANAHTAR = ['timestamp', 'time', 'ts', 'startTimestamp', 'date', 'x', 'period', 'startTime'];
+  const DEGER_ANAHTAR = ['value', 'val', 'y', 'metricValue', 'count', 'data'];
+
+  function seriBul(node, adaylar) {
+    if (Array.isArray(node)) {
+      if (node.length) {
+        if (node.every(e => Array.isArray(e) && e.length >= 2 && !isNaN(toMs(e[0])) && (sayiMi(e[1]) || e[1] === null))) {
+          adaylar.push(node.filter(e => e[1] !== null).map(e => ({ t: toMs(e[0]), v: e[1] })));
+        }
+        else if (node.every(nesneMi)) {
+          const anahtarlar = Object.keys(node[0]);
+          const tk = ZAMAN_ANAHTAR.find(k => anahtarlar.includes(k) && node.every(e => !isNaN(toMs(e[k]))))
+                  || anahtarlar.find(k => node.every(e => !isNaN(toMs(e[k]))));
+          if (tk) {
+            const vk = DEGER_ANAHTAR.find(k => k !== tk && anahtarlar.includes(k) && node.every(e => sayiMi(e[k]) || e[k] === null))
+                    || anahtarlar.find(k => k !== tk && node.every(e => sayiMi(e[k]) || e[k] === null));
+            if (vk) adaylar.push(node.filter(e => e[vk] !== null).map(e => ({ t: toMs(e[tk]), v: e[vk] })));
+          }
+        }
+      }
+      node.forEach(e => seriBul(e, adaylar));
+    } else if (nesneMi(node)) {
+      const anahtarlar = Object.keys(node);
+      if (anahtarlar.length && anahtarlar.every(k => !isNaN(toMs(k)) && (sayiMi(node[k]) || node[k] === null))) {
+        adaylar.push(anahtarlar.filter(k => node[k] !== null).map(k => ({ t: toMs(k), v: node[k] })));
+      }
+      const diziler = anahtarlar.filter(k => Array.isArray(node[k]) && node[k].length);
+      diziler.forEach(a => {
+        if (!node[a].every(x => !isNaN(toMs(x)) && typeof x !== 'object')) return;
+        diziler.forEach(b => {
+          if (a === b || node[b].length !== node[a].length) return;
+          if (!node[b].every(x => sayiMi(x) || x === null)) return;
+          if (node[b].every(x => sayiMi(x) && x > 1e9)) return;
+          adaylar.push(node[a].map((t, i) => ({ t: toMs(t), v: node[b][i] })).filter(p => p.v !== null));
+        });
+      });
+      anahtarlar.forEach(k => seriBul(node[k], adaylar));
+    }
+  }
+
+  // Ledger'ın bilinen yanıt yapısı: timeBuckets[] ile metricValuesByDimensionMap[FC][] aynı sırada
+  function ledgerSeriCikar(json, metrikAd) {
+    let bulunan = null;
+    (function gez(n) {
+      if (bulunan || !n || typeof n !== 'object') return;
+      if (Array.isArray(n.timeBuckets) && Array.isArray(n.result)) { bulunan = n; return; }
+      Object.keys(n).forEach(k => gez(n[k]));
+    })(json);
+    if (!bulunan) return null;
+
+    const zamanlar = bulunan.timeBuckets;
+    const toplamlar = new Array(zamanlar.length).fill(null);
+    bulunan.result.forEach(r => {
+      const metrik = r && r.metricValuesByNameMap && r.metricValuesByNameMap[metrikAd || LEDGER_METRIC];
+      const harita = metrik && metrik.metricValuesByDimensionMap;
+      if (!harita) return;
+      Object.keys(harita).forEach(fc => {
+        (harita[fc] || []).forEach((deger, i) => {
+          const n = Number(deger);
+          if (deger === null || deger === '' || !isFinite(n) || i >= toplamlar.length) return;
+          toplamlar[i] = (toplamlar[i] || 0) + n;
+        });
+      });
+    });
+    const seri = zamanlar
+      .map((t, i) => ({ t: toMs(t), v: toplamlar[i] }))
+      .filter(p => !isNaN(p.t) && p.v !== null);
+    return seri.length ? seri : null;
+  }
+
+  function seriCikar(json, metrikAd) {
+    const ozel = ledgerSeriCikar(json, metrikAd);
+    if (ozel) return ozel;
+    if (metrikAd && metrikAd !== LEDGER_METRIC) return null;   // diğer metriklerde tahmini ayrıştırma yapma
+    const adaylar = [];
+    seriBul(json, adaylar);
+    if (!adaylar.length) return null;
+    adaylar.sort((a, b) => b.length - a.length);
+    return adaylar[0].sort((a, b) => a.t - b.t);
+  }
+
+  // Tek bir metriği çeker, ham yanıtı panele ekler, saatlik seriyi döndürür
+  async function metrikSerisi(ad, basSn, bitSn) {
+    const metin = await istek(ledgerUrl(basSn, bitSn + 3600, ad));
+    hamEl.textContent += (hamEl.textContent ? '\n\n' : '') + '--- ' + ad + ' ---\n' + metin;
+    console.log('[Vardiya Tabloları] ' + ad + ' yanıtı:', metin);
+    let json;
+    try { json = JSON.parse(metin); }
+    catch (e) { throw new Error('Yanıt JSON değil (oturum süresi dolmuş olabilir)'); }
+    const seri = seriCikar(json, ad);
+    if (!seri || !seri.length) throw new Error(ad + ' verisi yanıtta bulunamadı (Ham Ledger verisine bak)');
+    return seri;
+  }
+
+  // ---------- Saatlik hesap ----------
+  const anahtar = ms => Math.round(ms / 60000);
+  const haritaYap = seri => new Map((seri || []).map(p => [anahtar(p.t), p.v]));
+
+  // h0 ile başlayan saatin adedi.
+  // Normal saat: sonraki saatin kümülatifi - bu saatin kümülatifi.
+  // Gece yarısında biten saat (23:00-00:00): sayaç sıfırlandığı için ertesi günün 00:00'ındaki
+  // "Yest. EOD" değerinden bu saatin başındaki kümülatif çıkarılır.
+  function saatlikFark(h0, harita, eodHarita) {
+    const simdi = harita.get(anahtar(h0));
+    if (simdi == null) return null;
+    const sonrakiMs = h0 + 3600000;
+    if (new Date(sonrakiMs).getHours() === 0) {
+      const eod = eodHarita.get(anahtar(sonrakiMs));
+      return (eod != null && eod >= simdi) ? eod - simdi : null;
+    }
+    const sonraki = harita.get(anahtar(sonrakiMs));
+    return (sonraki != null && sonraki >= simdi) ? sonraki - simdi : null;
+  }
+
+  // Seçilen aralıktaki her gün için günlük plan değerini ve toplamını panelde gösterir
+  // Seçilen vardiya saatlerindeki günlük plan değerleri: Map(gün ISO -> plan)
+  function planGunleri(planSeri, basSn, bitSn) {
+    const gunler = new Map();
+    (planSeri || [])
+      .filter(p => p.t >= basSn * 1000 && p.t < bitSn * 1000)     // sadece seçilen vardiya saatleri
+      .forEach(p => {
+        const gun = yerelISO(new Date(p.t));
+        if (!gunler.has(gun)) gunler.set(gun, p.v);
+      });
+    return gunler;
+  }
+
+  // Sağ tabloda etiketine (ve verilmişse gününe) göre değer hücresini bulur
+  function sagHucre(etiket, gun) {
+    const lbl = Array.from(overlay.querySelectorAll('#vt-sag td.lbl')).find(td =>
+      (td.dataset.etiket || td.textContent.trim()) === etiket && (gun === undefined || td.dataset.gun === gun));
+    return lbl ? lbl.nextElementSibling : null;
+  }
+  // Günlük planı "Promise Customer Shipment Sayısı" satır(lar)ına yazar
+  function sagPlanYaz(gunler) {
+    gunler.forEach((deger, gun) => {
+      const h = sagHucre(SAG_PROMISE_SATIR, gun);
+      if (h) h.textContent = sayiYaz(deger);
+    });
+  }
+  function sagBacklogYaz(deger) {
+    const h = sagHucre(SAG_BACKLOG_SATIR);
+    if (h) h.textContent = deger == null ? '' : sayiYaz(deger);
+  }
+
+  function planOzetiYaz(planSeri, basSn, bitSn) {
+    const kutu = $('#vt-plan');
+    kutu.textContent = '';
+    if (!planSeri) return;
+    const gunler = planGunleri(planSeri, basSn, bitSn);
+    if (!gunler.size) return;
+
+    const baslik = document.createElement('span');
+    baslik.style.cssText = 'background:none;border:none;padding:0';
+    baslik.textContent = 'Günlük plan:';
+    kutu.appendChild(baslik);
+    gunler.forEach((deger, gun) => {
+      const s = document.createElement('span');
+      s.textContent = trTarih(gun) + ': ' + sayiYaz(deger);
+      kutu.appendChild(s);
+    });
+  }
+
+  // Excel'deki CEILING(x; 100): yukarı doğru 100'ün katına yuvarlar
+  const yuzeYuvarla = x => Math.ceil(Math.round(x * 1e6) / 1e6 / 100) * 100;
+
+  // Hedef Pack hücrelerini ve toplamını yeniden hesaplar.
+  // Excel mantığı: =CEILING(günlük plan / SUM(Çalışma Saati) * satırın Çalışma Saati; 100)
+  // Panelde günün toplam çalışma saati HEDEF_PACK_SAAT (21) olarak alınır; Çalışma Saati boşsa 1 sayılır.
+  function hedefYenile() {
+    const satirlar = Array.from(overlay.querySelectorAll('#vt-sol tr')).filter(tr => tr.querySelector('td.saat'));
+    let toplam = 0, dolu = 0;
+    satirlar.forEach(tr => {
+      const hucre = tr.children[HEDEF_KOLON_INDEX];
+      if (tr.dataset.plan === undefined) { hucre.textContent = ''; return; }
+      const metin = (tr.children[CALISMA_KOLON_INDEX].textContent || '').trim().replace(',', '.');
+      const carpan = metin === '' || isNaN(Number(metin)) ? 1 : Number(metin);
+      const hedef = yuzeYuvarla(Number(tr.dataset.plan) / HEDEF_PACK_SAAT * carpan);
+      hucre.textContent = sayiYaz(hedef);
+      toplam += hedef;
+      dolu++;
+    });
+    const toplamSatir = overlay.querySelector('#vt-sol tr.toplam');
+    if (toplamSatir) toplamSatir.children[HEDEF_KOLON_INDEX].textContent = dolu ? sayiYaz(toplam) : '';
+  }
+
+  // Elle yazılan sayıyı okur: "1.234", "1234", "1 234", "1.234,5" gibi biçimleri kabul eder
+  function sayiOku(m) {
+    m = (m || '').trim().replace(/\s/g, '');
+    if (!m) return null;
+    if (m.includes(',')) m = m.replace(/\./g, '').replace(',', '.');
+    else if (/^\d{1,3}(\.\d{3})+$/.test(m)) m = m.replace(/\./g, '');
+    const n = Number(m);
+    return isFinite(n) ? n : null;
+  }
+
+  // Hedef Fracs hücrelerini ve toplamını sağ tablodaki "Promise Fracs Sayısı" değer(ler)ine göre yeniden hesaplar.
+  // Gün geçişli vardiyada her satır kendi gününün hedefini kullanır.
+  function hedefFracsYenile() {
+    const satirlar = Array.from(overlay.querySelectorAll('#vt-sol tr')).filter(tr => tr.querySelector('td.saat'));
+    let toplam = 0, dolu = 0;
+    satirlar.forEach(tr => {
+      const hucre = tr.children[HEDEF_FRACS_KOLON_INDEX];
+      const sagH = tr.dataset.gun ? sagHucre(SAG_PROMISE_FRACS_SATIR, tr.dataset.gun) : sagHucre(SAG_PROMISE_FRACS_SATIR);
+      const gunlukHedef = sagH ? sayiOku(sagH.textContent) : null;
+      if (gunlukHedef == null) { hucre.textContent = ''; return; }
+      const carpanSayi = sayiOku(tr.children[CALISMA_KOLON_INDEX].textContent);
+      const carpan = carpanSayi == null ? 1 : carpanSayi;
+      const ham = Math.round(gunlukHedef / HEDEF_PACK_SAAT * carpan * 1e6) / 1e6;
+      const hedef = Math.ceil(ham / HEDEF_FRACS_YUVARLAMA) * HEDEF_FRACS_YUVARLAMA;
+      hucre.textContent = sayiYaz(hedef);
+      toplam += hedef;
+      dolu++;
+    });
+    const toplamSatir = overlay.querySelector('#vt-sol tr.toplam');
+    if (toplamSatir) toplamSatir.children[HEDEF_FRACS_KOLON_INDEX].textContent = dolu ? sayiYaz(toplam) : '';
+  }
+
+  // ---------- Verileri tablolara yaz ----------
+  // veri = { pack:{seri,eod}, fracs:{seri,eod} | null }
+  function tablolaraYaz(veri) {
+    const v = vardiyaBul(selV.value);
+    const [y, m, g] = inBas.value.split('-').map(Number);
+    const packH = haritaYap(veri.pack.seri), packE = haritaYap(veri.pack.eod);
+    const fracsH = veri.fracs ? haritaYap(veri.fracs.seri) : null;
+    const fracsE = veri.fracs ? haritaYap(veri.fracs.eod) : null;
+    const planH = veri.plan ? haritaYap(veri.plan) : null;
+
+    const satirlar = Array.from(overlay.querySelectorAll('#vt-sol tr')).filter(tr => tr.querySelector('td.saat'));
+    const toplamSatir = overlay.querySelector('#vt-sol tr.toplam');
+
+    let packToplam = 0, packDolu = 0, fracsToplam = 0, fracsDolu = 0;
+    satirlar.forEach((tr, i) => {
+      const h0 = new Date(y, m - 1, g, v.bas + i, 0, 0).getTime();
+
+      const pack = saatlikFark(h0, packH, packE);
+      const packHucre = tr.children[SOL_KOLON_INDEX];
+      if (pack !== null) { packHucre.textContent = sayiYaz(pack); packToplam += pack; packDolu++; }
+      else packHucre.textContent = '';
+
+      if (planH) {
+        const plan = planH.get(anahtar(h0));
+        if (plan != null) tr.dataset.plan = plan;      // o saatin gününe ait günlük plan
+        else delete tr.dataset.plan;
+      }
+
+      const fracsHucre = tr.children[FRACS_KOLON_INDEX];
+      let fracs = null;
+      if (fracsH && pack !== null) {
+        const dahil = saatlikFark(h0, fracsH, fracsE);   // fracs dahil adet
+        if (dahil !== null) fracs = dahil - pack;         // fracs = dahil - hariç
+      }
+      if (fracs !== null) { fracsHucre.textContent = sayiYaz(fracs); fracsToplam += fracs; fracsDolu++; }
+      else if (veri.fracs) fracsHucre.textContent = '';
+    });
+
+    if (planH) hedefYenile();
+
+    if (toplamSatir) {
+      toplamSatir.children[SOL_KOLON_INDEX].textContent = packDolu ? sayiYaz(packToplam) : '';
+      if (veri.fracs) toplamSatir.children[FRACS_KOLON_INDEX].textContent = fracsDolu ? sayiYaz(fracsToplam) : '';
+    }
+
+    const lbl = Array.from(overlay.querySelectorAll('#vt-sag td.lbl')).find(td => td.textContent.trim() === SAG_SATIR);
+    if (lbl && lbl.nextElementSibling) lbl.nextElementSibling.textContent = packDolu ? sayiYaz(packToplam) : '';
+
+    if (veri.fracs) {
+      const lblF = Array.from(overlay.querySelectorAll('#vt-sag td.lbl')).find(td => td.textContent.trim() === SAG_FRACS_SATIR);
+      if (lblF && lblF.nextElementSibling) lblF.nextElementSibling.textContent = fracsDolu ? sayiYaz(fracsToplam) : '';
+    }
+
+    return { packDolu, packToplam, fracsDolu, fracsToplam };
+  }
+
+  // ATLAS'tan çekilen sütunlar. Sort için ATLAS'ta Hedef İşlem = Sort, Alt işlem = Batchy Rebin seçilidir.
+  const ATLAS_KOLONLAR = [
+    { ad: 'Pick', departman: 'PICK', altIslem: null,                satir: 'Total Pick', kolon: PICK_KOLON_INDEX },
+    { ad: 'Sort', departman: 'SORT', altIslem: 'SORT_BATCHY_REBIN', satir: 'Total Sort', kolon: SORT_KOLON_INDEX }
+  ];
+
+  // ATLAS: verilen aralık için ilgili "Total ..." satırındaki Opportunities değerini döndürür (satır yoksa null)
+  async function atlasToplamPick(basSn, bitSn, ilk, ayar) {
+    const govde = JSON.stringify({
+      variables: Object.assign(
+        { warehouseId: ATLAS_WAREHOUSE, department: ayar.departman },
+        ayar.altIslem ? { subprocess: ayar.altIslem } : {},
+        { timeRanges: [{ startTime: basSn, endTime: bitSn }] }
+      ),
+      extensions: { persistedQuery: { version: 1, sha256Hash: ATLAS_HASH } }
+    });
+    const metin = await istek(ATLAS_BASE + '/graphql', {
+      method: 'POST',
+      body: govde,
+      headers: { 'Content-Type': 'application/json', Origin: ATLAS_BASE, Referer: ATLAS_BASE + '/' }
+    });
+    if (ilk) hamEl.textContent += (hamEl.textContent ? '\n\n' : '') + '--- ATLAS ' + ayar.ad + ' (ilk saat, örnek yanıt) ---\n' + metin.slice(0, 1500);
+
+    let json;
+    try { json = JSON.parse(metin); }
+    catch (e) { throw new Error('ATLAS yanıtı JSON değil (oturum süresi dolmuş olabilir)'); }
+    if (json.errors && json.errors.length) throw new Error('ATLAS: ' + (json.errors[0].message || 'GraphQL hatası'));
+
+    const rapor = json.data && json.data.getReportingByWarehouseId;
+    if (!rapor) throw new Error('ATLAS yanıtında rapor bulunamadı');
+    if (rapor.totalsReportsErrorMessage) throw new Error('ATLAS: ' + rapor.totalsReportsErrorMessage);
+    const satir = (rapor.totalsReports || []).find(r => r.defectType === ayar.satir);
+    return satir ? Number(satir.opportunities) : null;
+  }
+
+  // Vardiyadaki her saat için ATLAS'tan Pick değerini çeker (en fazla 4 paralel istek) ve Pick sütununa yazar
+  async function pickVerisiniYaz(no, ayar) {
+    const v = vardiyaBul(selV.value);
+    const [y, m, g] = inBas.value.split('-').map(Number);
+    const satirlar = Array.from(overlay.querySelectorAll('#vt-sol tr')).filter(tr => tr.querySelector('td.saat'));
+    const degerler = new Array(satirlar.length).fill(null);
+    let hata = null, sira = 0;
+
+    async function isci() {
+      while (no === sonIstekNo) {
+        const i = sira++;
+        if (i >= satirlar.length) return;
+        const h0 = new Date(y, m - 1, g, v.bas + i, 0, 0).getTime();
+        if (h0 > Date.now()) continue;                       // henüz başlamamış saat
+        try {
+          degerler[i] = await atlasToplamPick(Math.floor(h0 / 1000), Math.floor(h0 / 1000) + 3600, i === 0, ayar);
+        } catch (e) {
+          hata = hata || e;
+        }
+      }
+    }
+    await Promise.all([isci(), isci(), isci(), isci()]);
+    if (no !== sonIstekNo) return null;
+
+    let toplam = 0, dolu = 0;
+    satirlar.forEach((tr, i) => {
+      const hucre = tr.children[ayar.kolon];
+      if (degerler[i] !== null && isFinite(degerler[i])) {
+        hucre.textContent = sayiYaz(degerler[i]);
+        toplam += degerler[i];
+        dolu++;
+      } else {
+        hucre.textContent = '';
+      }
+    });
+    const toplamSatir = overlay.querySelector('#vt-sol tr.toplam');
+    if (toplamSatir) toplamSatir.children[ayar.kolon].textContent = dolu ? sayiYaz(toplam) : '';
+    return { toplam, dolu, hata };
+  }
+
+  // ---------- Picking Console (Cubiscan / Transfer) ----------
+  let pcSurecOnbellek = null;
+  async function pcSurecleri() {
+    if (pcSurecOnbellek) return pcSurecOnbellek;
+    try {
+      const metin = await istek(PC_BASE + '/api/fcs/' + PC_FC + '/reports/scorecard/pick-processes');
+      const liste = JSON.parse(metin).pickProcessList;
+      if (Array.isArray(liste) && liste.length) pcSurecOnbellek = liste;
+    } catch (e) {
+      console.warn('[Vardiya Tabloları] pick process listesi alınamadı, yedek liste kullanılacak', e);
+    }
+    return pcSurecOnbellek || [];
+  }
+
+  // Tek bir pick process için aralıktaki toplanan adet (Scorecard Totals > Picks)
+  async function pcToplananAdet(surec, basSn, sonSn) {
+    const metin = await istek(PC_BASE + '/api/fcs/' + PC_FC + '/reports/current-scorecard/from/' + basSn + '/to/' + sonSn, {
+      method: 'POST',
+      body: JSON.stringify({ pickProcessList: [surec] }),
+      headers: { 'Content-Type': 'application/json', Origin: PC_BASE, Referer: PC_BASE + '/fc/' + PC_FC + '/reports/current-scorecard' }
+    });
+    let json;
+    try { json = JSON.parse(metin); }
+    catch (e) { throw new Error('Picking Console yanıtı JSON değil (oturum süresi dolmuş olabilir)'); }
+    if (!json || !json.activeScorecardData) throw new Error('Picking Console yanıtında scorecard yok');
+    const t = json.activeScorecardData.fullCurrentScorecardData;
+    return t ? (Number(t.quantityPicked) || 0) : 0;      // veri yoksa 0
+  }
+
+  // Cubiscan ve Transfer toplamlarını çekip sağ tabloya yazar
+  async function pcVerisiniYaz(no, basSn, bitSn) {
+    // Bitiş, sitede "07:00" seçmekle aynı: site dakikanın sonuna kadar sayar (23:59 → 23:59:59), yani 07:00 → 07:00:59
+    const sonSn = Math.min(bitSn + 59, Math.floor(Date.now() / 1000));
+    const zamanYaz = sn => new Date(sn * 1000).toLocaleString('tr-TR');
+    const aralikYazi = zamanYaz(basSn) + ' → ' + zamanYaz(sonSn) + '  (from ' + basSn + ' / to ' + sonSn + ')';
+    if (sonSn < basSn) {                                                // vardiya henüz başlamadı
+      hamEl.textContent += (hamEl.textContent ? '\n\n' : '') + '--- Picking Console: vardiya henüz başlamadı (' + zamanYaz(basSn) + ') ---';
+      return { cub: { deger: null, hata: null }, tr: { deger: null, hata: null } };
+    }
+    const tumu = await pcSurecleri();
+    let transfer = tumu.filter(s => typeof s === 'string' && s.indexOf(PC_TRANSFER_ON_EK) === 0);
+    if (!transfer.length) transfer = PC_TRANSFER_YEDEK;
+
+    const isler = PC_CUBISCAN_SURECLERI.map(s => ({ grup: 'cub', s }))
+      .concat(transfer.map(s => ({ grup: 'tr', s })));
+    const sonuclar = await Promise.all(isler.map(i =>
+      pcToplananAdet(i.s, basSn, sonSn).then(v => Object.assign({ v }, i), hata => Object.assign({ hata }, i))));
+    if (no !== sonIstekNo) return null;
+
+    hamEl.textContent += (hamEl.textContent ? '\n\n' : '') + '--- Picking Console (picks) ---\nAralık: ' + aralikYazi + '\n'
+      + sonuclar.map(r => r.s + ': ' + (r.hata ? 'HATA ' + r.hata.message : r.v)).join('\n');
+
+    const topla = grup => {
+      const l = sonuclar.filter(r => r.grup === grup);
+      const hatali = l.filter(r => r.hata);
+      if (hatali.length === l.length) return { deger: null, hata: hatali[0].hata };
+      return {
+        deger: l.reduce((a, r) => a + (r.v || 0), 0),
+        hata: hatali.length ? new Error(hatali.map(r => r.s).join(', ') + ' alınamadı: ' + hatali[0].hata.message) : null
+      };
+    };
+    const cub = topla('cub'), tr = topla('tr');
+    const yaz = (etiket, d) => { const h = sagHucre(etiket); if (h) h.textContent = d == null ? '' : sayiYaz(d); };
+    yaz(SAG_CUBISCAN_SATIR, cub.deger);
+    yaz(SAG_TRANSFER_SATIR, tr.deger);
+    return { cub, tr };
+  }
+
+  let sonIstekNo = 0;
+  let bulunanFracsEodAd = null;
+  async function verileriCek() {
+    const no = ++sonIstekNo;
+    if (!inBas.value || !inBit.value) { durumYaz('Tarih seçin', 'hata'); return; }
+    const { bas, bit } = aralikSaniye();
+    if (bit <= bas) { durumYaz('Bitiş, başlangıçtan sonra olmalı', 'hata'); return; }
+
+    const gunGecisi = inBas.value !== inBit.value;   // aralık gece yarısını geçiyorsa EOD verisi de gerekir
+    const uyarilar = [];
+    hamEl.textContent = '';
+    $('#vt-plan').textContent = '';
+    durumYaz('Ledger verisi çekiliyor...');
+
+    try {
+      // 1) Pack
+      const packSeri = await metrikSerisi(LEDGER_METRIC, bas, bit);
+      if (no !== sonIstekNo) return;
+
+      let packEod = null;
+      if (gunGecisi) {
+        try {
+          packEod = await metrikSerisi(LEDGER_EOD_METRIC, bas, bit);
+        } catch (e) {
+          uyarilar.push('Pack gece yarısı saati alınamadı: ' + e.message);
+        }
+        if (no !== sonIstekNo) return;
+      }
+
+      // 2) Fracs (ayrı istekler; hata olursa Pack verisi etkilenmez)
+      let fracs = null;
+      try {
+        const fSeri = await metrikSerisi(LEDGER_FRACS_METRIC, bas, bit);
+        if (no !== sonIstekNo) return;
+        let fEod = null;
+        if (gunGecisi) {
+          const adaylar = bulunanFracsEodAd ? [bulunanFracsEodAd] : LEDGER_FRACS_EOD_ADAYLARI;
+          let sonHata = null;
+          for (const ad of adaylar) {
+            try {
+              fEod = await metrikSerisi(ad, bas, bit);
+              bulunanFracsEodAd = ad;
+              sonHata = null;
+              break;
+            } catch (e) {
+              sonHata = e;
+            }
+            if (no !== sonIstekNo) return;
+          }
+          if (no !== sonIstekNo) return;
+          if (!fEod) {
+            uyarilar.push('Fracs gece yarısı saati alınamadı (' + adaylar.length + ' ad denendi, son hata: ' + (sonHata ? sonHata.message : '?') + ')');
+          }
+        }
+        fracs = { seri: fSeri, eod: fEod };
+      } catch (e) {
+        if (no !== sonIstekNo) return;
+        uyarilar.push('Fracs alınamadı: ' + e.message);
+      }
+
+      // 3) Hedef Pack için günlük plan (ayrı istek; hata olursa diğer veriler etkilenmez)
+      let plan = null;
+      try {
+        plan = await metrikSerisi(LEDGER_PLAN_METRIC, bas, bit);
+      } catch (e) {
+        uyarilar.push('Hedef Pack planı alınamadı: ' + e.message);
+      }
+      if (no !== sonIstekNo) return;
+
+      // 3b) Backlog: seçilen aralığın son değeri (ayrı istek; hata olursa diğer veriler etkilenmez)
+      let backlog = null;
+      try {
+        const bSeri = (await metrikSerisi(LEDGER_BACKLOG_METRIC, bas, bit)).slice().sort((a, b) => a.t - b.t);
+        const uygun = bSeri.filter(p => p.t <= bit * 1000);      // vardiya bitiş saatindeki (yoksa en son mevcut) değer
+        if (uygun.length) backlog = uygun[uygun.length - 1].v;
+      } catch (e) {
+        uyarilar.push('Backlog alınamadı: ' + e.message);
+      }
+      if (no !== sonIstekNo) return;
+
+      planOzetiYaz(plan, bas, bit);
+      const sonuc = tablolaraYaz({ pack: { seri: packSeri, eod: packEod }, fracs, plan });
+      if (plan) sagPlanYaz(planGunleri(plan, bas, bit));        // Promise Customer Shipment Sayısı
+      if (backlog !== null) sagBacklogYaz(backlog);
+
+      // 4) Pick/Sort (ATLAS, saat saat) ve Cubiscan/Transfer (Picking Console) aynı anda; hata olursa diğerleri etkilenmez
+      durumYaz('Pick/Sort (ATLAS) ve Cubiscan/Transfer (Picking Console) çekiliyor...');
+      const [atlasSonuclari, pc] = await Promise.all([
+        Promise.all(ATLAS_KOLONLAR.map(a => pickVerisiniYaz(no, a))),
+        pcVerisiniYaz(no, bas, bit).catch(e => ({ genelHata: e }))
+      ]);
+      if (no !== sonIstekNo || atlasSonuclari.some(s => !s) || !pc) return;
+      let pickYazi = '';
+      if (pc.genelHata) {
+        uyarilar.push('Cubiscan/Transfer (Picking Console) alınamadı: ' + pc.genelHata.message);
+      } else {
+        [['Cubiscan', pc.cub], ['Transfer', pc.tr]].forEach(([ad, x]) => {
+          if (x.hata) uyarilar.push(ad + ' (Picking Console): ' + x.hata.message);
+          if (x.deger != null) pickYazi += ' · ' + ad.toLowerCase() + ' ' + sayiYaz(x.deger);
+        });
+      }
+      ATLAS_KOLONLAR.forEach((a, i) => {
+        const s = atlasSonuclari[i];
+        if (s.hata) uyarilar.push(a.ad + ' (ATLAS) eksik/alınamadı: ' + s.hata.message);
+        if (s.dolu) pickYazi += ' · ' + a.ad.toLowerCase() + ' ' + sayiYaz(s.toplam);
+      });
+
+      const uyari = uyarilar.length ? ' · ' + uyarilar.join(' · ') : '';
+      if (!sonuc.packDolu) {
+        durumYaz('Veri geldi ama bu aralıkta eşleşen saat yok' + uyari, 'hata');
+      } else {
+        const fracsYazi = (fracs ? ' · fracs ' + sayiYaz(sonuc.fracsToplam) : '')
+                        + (backlog !== null ? ' · backlog ' + sayiYaz(backlog) : '');
+        durumYaz('Güncellendi: ' + new Date().toLocaleTimeString('tr-TR') + ' · pack ' + sayiYaz(sonuc.packToplam) + fracsYazi + pickYazi + uyari,
+                 uyarilar.length ? 'hata' : 'ok');
+      }
+    } catch (err) {
+      if (no !== sonIstekNo) return;
+      console.error('[Vardiya Tabloları]', err);
+      durumYaz('Hata: ' + err.message, 'hata');
+    }
+  }
+
+  function tablolariOlustur() {
+    const v = vardiyaBul(selV.value);
+    $('#vt-sol-wrap').innerHTML = solTabloYap(v, inBas.value, inBit.value);
+    $('#vt-sag-wrap').innerHTML = sagTabloYap(inBas.value, inBit.value);
+  }
+
+  // Vardiya/tarih değişince sadece tabloyu yeniden kurar; veri yalnızca "Verileri Çek" ile gelir
+  function yenidenOlustur() {
+    sonIstekNo++;               // bekleyen istek varsa sonucunu yok say
+    tablolariOlustur();
+    durumYaz('');
+    $('#vt-plan').textContent = '';
+  }
+
+  selV.addEventListener('change', () => { bitisiOtomatikAyarla(); yenidenOlustur(); });
+  inBas.addEventListener('change', () => { bitisiOtomatikAyarla(); yenidenOlustur(); });
+  inBit.addEventListener('change', yenidenOlustur);
+  $('#vt-fetch').addEventListener('click', verileriCek);
+
+  // Çalışma Saati hücresi değişince Hedef Pack'i yeniden hesapla
+  $('#vt-sol-wrap').addEventListener('input', e => {
+    const td = e.target.closest && e.target.closest('td');
+    if (td && td.cellIndex === CALISMA_KOLON_INDEX) { hedefYenile(); hedefFracsYenile(); }
+  });
+
+  // Sağ tabloda "Promise Fracs Sayısı" (fracs hedefi) girildikçe Hedef Fracs sütununu güncelle
+  $('#vt-sag-wrap').addEventListener('input', e => {
+    const td = e.target.closest && e.target.closest('td');
+    const lbl = td && td.previousElementSibling;
+    if (lbl && lbl.dataset && lbl.dataset.etiket === SAG_PROMISE_FRACS_SATIR) hedefFracsYenile();
+  });
+
+  // ---------- Kayıt / geri yükleme / sıfırlama ----------
+  let kayitZamani = null, kayitKilitli = true;
+
+  function durumuTopla() {
+    return {
+      surum: TABLO_SURUM,
+      vardiya: selV.value, bas: inBas.value, bit: inBit.value,
+      sol: $('#vt-sol-wrap').innerHTML,
+      sag: $('#vt-sag-wrap').innerHTML,
+      plan: $('#vt-plan').innerHTML,
+      durum: durum.textContent, durumSinif: durum.className
+    };
+  }
+  function kaydetPlanla() {
+    if (kayitKilitli) return;
+    clearTimeout(kayitZamani);
+    kayitZamani = setTimeout(
+      () => dbYaz(durumuTopla()).catch(e => console.warn('[Vardiya Tabloları] kayıt hatası', e)),
+      400
+    );
+  }
+
+  (async function baslat() {
+    let kayit = null;
+    try { kayit = await dbOku(); }
+    catch (e) { console.warn('[Vardiya Tabloları] okuma hatası', e); }
+
+    if (kayit && kayit.sol && kayit.sag && kayit.surum === TABLO_SURUM) {
+      selV.value = kayit.vardiya;
+      inBas.value = kayit.bas;
+      inBit.value = kayit.bit;
+      $('#vt-sol-wrap').innerHTML = kayit.sol;
+      $('#vt-sag-wrap').innerHTML = kayit.sag;
+      $('#vt-plan').innerHTML = kayit.plan || '';
+      OTO_ETIKETLER.forEach(e => overlay.querySelectorAll('#vt-sag td.lbl[data-etiket="' + e + '"]')
+        .forEach(td => td.nextElementSibling && td.nextElementSibling.classList.add('oto')));
+      const yarim = (kayit.durum || '').includes('çekiliyor');   // yenileme veri çekerken olduysa
+      durumYaz(yarim ? '' : (kayit.durum || ''), yarim ? '' : kayit.durumSinif);
+    } else {
+      bitisiOtomatikAyarla();
+      tablolariOlustur();
+    }
+
+    // Observer geri yüklemeden SONRA bağlanır; böylece açılışta eski kaydın üzerine boş veri yazılmaz
+    new MutationObserver(kaydetPlanla).observe($('#vt-panel'), {
+      childList: true, subtree: true, characterData: true,
+      attributes: true, attributeFilter: ['data-plan', 'class']
+    });
+    [selV, inBas, inBit].forEach(el => el.addEventListener('change', kaydetPlanla));
+    kayitKilitli = false;
+  })();
+
+  $('#vt-reset').addEventListener('click', async () => {
+    if (!confirm('Tablolardaki tüm veriler ve kayıtlı bilgiler silinecek. Emin misin?')) return;
+    sonIstekNo++;                         // bekleyen istek varsa sonucunu yok say
+    kayitKilitli = true;
+    clearTimeout(kayitZamani);
+    try { await dbSil(); }
+    catch (e) { console.warn('[Vardiya Tabloları] silme hatası', e); }
+
+    selV.value = '23-07';
+    inBas.value = yerelISO(new Date());
+    bitisiOtomatikAyarla();
+    bulunanFracsEodAd = null;
+    hamEl.textContent = '';
+    $('#vt-plan').textContent = '';
+    tablolariOlustur();
+    durumYaz('Sıfırlandı', 'ok');
+    setTimeout(() => { kayitKilitli = false; }, 0);   // observer bu sıfırlamayı tekrar kaydetmesin
+  });
+
+  const aç = () => overlay.classList.add('open');
+  const kapat = () => overlay.classList.remove('open');
+
+  $('#vt-close').addEventListener('click', kapat);
+  overlay.addEventListener('mousedown', e => { if (e.target === overlay) kapat(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') kapat(); });
+
+  // ---------- Buton: Options'ın yanına ----------
+  // Buton eskisi gibi Options'ın hemen yanında durur; sadece position:absolute olduğu için
+  // sayfa düzeninde yer kaplamaz (üstteki gri alan büyümez).
+  const btn = document.createElement('button');
+  btn.id = 'vt-btn';
+  btn.type = 'button';
+  btn.textContent = 'Tablolar';
+  btn.addEventListener('click', e => {
+    e.preventDefault();
+    overlay.classList.contains('open') ? kapat() : aç();
+  });
+
+  function optionsBul() {
+    const adaylar = document.querySelectorAll('button, a, input[type="button"], input[type="submit"], span, div');
+    for (const el of adaylar) {
+      if (el.id === 'vt-btn' || el.closest('#vt-overlay')) continue;
+      const metin = (el.tagName === 'INPUT' ? el.value : el.textContent || '').trim();
+      if (metin === 'Options' && el.children.length <= 1) return el;
+    }
+    return null;
+  }
+
+  function yerlestir() {
+    const opt = optionsBul();
+    if (opt) {
+      opt.insertAdjacentElement('afterend', btn);
+      btn.classList.remove('vt-float');
+      const cs = getComputedStyle(opt);
+      const r = opt.getBoundingClientRect();
+      btn.style.fontFamily = cs.fontFamily;
+      btn.style.fontSize = cs.fontSize;
+      btn.style.fontWeight = cs.fontWeight;
+      btn.style.lineHeight = cs.lineHeight;
+      btn.style.padding = cs.padding;
+      btn.style.borderRadius = cs.borderRadius;
+      btn.style.verticalAlign = cs.verticalAlign;
+      btn.style.marginTop = cs.marginTop;
+      btn.style.marginBottom = cs.marginBottom;
+      btn.style.display = cs.display === 'block' ? 'inline-block' : cs.display;
+      if (r.height) btn.style.height = r.height + 'px';
+      return true;
+    }
+    return false;
+  }
+
+  if (!yerlestir()) {
+    let deneme = 0;
+    const t = setInterval(() => {
+      if (yerlestir() || ++deneme >= 20) {
+        clearInterval(t);
+        if (!btn.isConnected) {
+          btn.classList.add('vt-float');
+          document.body.appendChild(btn);
+        }
+      }
+    }, 300);
+  }
+})();
